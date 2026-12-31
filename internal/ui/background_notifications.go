@@ -143,8 +143,15 @@ func (b *BackgroundNotifier) OnAccountNotification(n matrix.Notification) {
 		addNotificationImages(&notif, s.Service, icon, picture)
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if !b.tracker.finishImages(&notif) {
+		if !b.tracker.finishImages(&notif) || b.accounts.Session(n.AccountID) != s {
 			return
+		}
+		current := s.Prefs.Get().Notifications
+		if !current.Enabled {
+			return
+		}
+		if prefs.ShowContent && !current.ShowContent {
+			notif = systemNotification(b.msgs, n, current, b.accounts.AccountCount() > 1)
 		}
 		if _, err := b.show(notif); err != nil {
 			b.log.Warn().Err(err).Msg("Failed to show a notification in the background")

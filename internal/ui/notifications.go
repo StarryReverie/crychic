@@ -129,6 +129,7 @@ func (a *App) notificationPrefsFor(accountID string) config.NotificationPrefs {
 		if sess := a.accounts.Session(accountID); sess != nil && sess.Prefs != nil {
 			return sess.Prefs.Get().Notifications
 		}
+		return config.NotificationPrefs{}
 	}
 	return a.accountPrefs().Get().Notifications
 }
@@ -175,9 +176,17 @@ func (a *App) OnNotification(n matrix.Notification) {
 		go func() {
 			addNotificationImages(&notif, svc, icon, picture)
 			cx.Post(func() {
-				if a.notifications.finishImages(&notif) {
-					_ = cx.ShowNotification(notif, nil)
+				if !a.notifications.finishImages(&notif) {
+					return
 				}
+				current := a.notificationPrefsFor(n.AccountID)
+				if !current.Enabled {
+					return
+				}
+				if !current.ShowContent {
+					notif = systemNotification(locales.For(cx), n, current, a.accountCount() > 1)
+				}
+				_ = cx.ShowNotification(notif, nil)
 			})
 		}()
 	})

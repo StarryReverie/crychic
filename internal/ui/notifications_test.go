@@ -29,6 +29,17 @@ func notificationTextMessages(sender, body string) []matrix.NotificationMessage 
 	return []matrix.NotificationMessage{{SenderName: sender, Preview: state.MessagePreview{Kind: state.PreviewText, SenderName: sender, Text: body}}}
 }
 
+func TestNotificationForRemovedAccountIsDropped(t *testing.T) {
+	a, _, _, _, app := newMultiAccountTestApp(t)
+	a.OnAccountNotification(matrix.Notification{
+		AccountID: "removed", RoomID: "!private:example.org", Messages: notificationTextMessages("Bob", "private"),
+	})
+	app.Settle()
+	if len(app.Notifications) != 0 {
+		t.Fatal("a removed account used the active account's notification preferences")
+	}
+}
+
 func TestNotificationShowsSenderAvatarAndPicture(t *testing.T) {
 	cached := id.ContentURIString("mxc://example.org/saki")
 	photo := media.Ref{MXC: "mxc://example.org/cat", Use: media.Inline, Size: media.InlineImageMaxEdge}
@@ -76,7 +87,20 @@ func TestNotificationShowsSenderAvatarAndPicture(t *testing.T) {
 	}
 	prefs := a.accountPrefs().Get().Notifications
 	prefs.ShowContent = false
-	a.setNotificationPrefs(prefs)
+	const pendingRoom = "!pending:example.org"
+	messages := notificationTextMessages("Bob", "private")
+	messages[0].AvatarMXC = cached
+	a.OnNotification(matrix.Notification{RoomID: pendingRoom, Messages: messages})
+	a.postToRoot(func(cx *core.Scope) {
+		if a.notifications.pending[roomNotificationID(pendingRoom)] == nil {
+			t.Error("expected notification waiting for its avatar")
+		}
+		a.setNotificationPrefs(prefs)
+	})
+	waitUntil(t, app, "pending notification shown", func() bool { return len(app.Notifications) == 3 })
+	if got := app.Notifications[2]; !got.Icon.Empty() || got.Body != locales.For(a.rootCx).NotifNewMessage() {
+		t.Fatal("notification leaked content after previews were disabled during avatar lookup")
+	}
 	if got := show("!c:example.org", cached); !got.Icon.Empty() || !got.Image.Empty() {
 		t.Fatalf("hidden content shows icon %+v, image %+v", got.Icon, got.Image)
 	}
