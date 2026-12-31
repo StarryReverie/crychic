@@ -4,14 +4,19 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
+	"maunium.net/go/mautrix/id"
 
 	"crychic/internal/matrix/media"
 )
@@ -199,6 +204,26 @@ func TestLightboxSwipeSwitchesBetweenImagesAndVideo(t *testing.T) {
 	})
 }
 
+func TestLightboxSwipeNeighborVideoIsPosterOnly(t *testing.T) {
+	gallery := lightboxSwipeGallery(t, 3)
+	gallery[2] = &lightboxTarget{
+		IsVideo: true, MXC: "mxc://ex/video", MIME: "video/webm", ReadOnly: true,
+		Thumb: media.Ref{MXC: "mxc://ex/poster"},
+	}
+	for i := range gallery {
+		gallery[i].Gallery = gallery
+		gallery[i].GalleryIndex = i
+	}
+	_, app := openLightboxSwipeGallery(t, lightboxSwipeTouchEnv, gallery, 1)
+	app.Advance(0)
+	if !app.Exists("id:lightbox-page-next") {
+		t.Fatal("next neighbor page was not laid out")
+	}
+	if players := app.QueryMounted("id:video-surface"); len(players) != 0 {
+		t.Fatalf("neighbor video preview mounted %d video players", len(players))
+	}
+}
+
 func TestLightboxSwipeBoundaryDoesNotLoop(t *testing.T) {
 	a, app := openLightboxSwipeGallery(t, lightboxSwipeTouchEnv, lightboxSwipeGallery(t, 3), 0)
 
@@ -335,4 +360,102 @@ func TestLightboxSwipeDisabledWhileEditing(t *testing.T) {
 		cur := a.lightbox.Get()
 		return cur != nil && cur != curTarget && strings.HasPrefix(cur.DataKey, "edited-")
 	})
+}
+
+func TestLightboxSwipeShowsNeighborPreviewWhileTargetLoads(t *testing.T) {
+	a, app := openLightboxSwipeGallery(t, lightboxSwipeTouchEnv, lightboxSwipeGallery(t, 3), 1, nsgotest.ManualFrames())
+	stage := app.Find("id:lightbox-stage")
+	swipeLightboxStage(t, app, -stage.Frame.Size.Width*0.35)
+	app.Advance(0)
+	if cur := a.lightbox.Get(); cur == nil || cur.GalleryIndex != 2 {
+		t.Fatalf("target = %+v, want gallery index 2", cur)
+	}
+	if !app.Exists("id:lightbox-picture") {
+		t.Fatal("new current page has no picture while it loads")
+	}
+	if src := app.Find("id:lightbox-picture").Image.Source; src.Pixels == nil {
+		t.Fatal("new current page did not reuse the neighbor preview pixels while its original loads")
+	}
+}
+
+func TestLightboxSwipeDefersLoadingRingUntilSettled(t *testing.T) {
+	pngBytes := encodeUITestPNG(t, 80, 60)
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/download/") {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer func() {
+		unblock()
+		srv.Close()
+	}()
+
+	a, app, _ := newLightboxFullscreenApp(t, lightboxSwipeTouchEnv, nsgotest.ManualFrames())
+	app.Resize(390, 844)
+	mm := media.New(testMediaSession(srv.URL), nil)
+	a.mediaMgrFn = func() *media.Manager { return mm }
+
+	gallery := make([]*lightboxTarget, 3)
+	for i := range gallery {
+		mxc := id.ContentURIString(fmt.Sprintf("mxc://example.org/ring-%d", i))
+		gallery[i] = &lightboxTarget{
+			MXC: mxc, MIME: "image/png", ReadOnly: true,
+			Thumb: media.Ref{MXC: mxc, MIME: "image/png", Use: media.Inline, Size: 256},
+		}
+	}
+	for i := range gallery {
+		gallery[i].Gallery = gallery
+		gallery[i].GalleryIndex = i
+	}
+	if _, err := mm.Fetch(context.Background(), gallery[1].Thumb); err != nil {
+		t.Fatal(err)
+	}
+	a.lightbox.Set(gallery[1])
+	stepUntil(t, app, "current thumbnail", func() bool {
+		if !app.Exists("id:lightbox-picture") {
+			return false
+		}
+		src := app.Find("id:lightbox-picture").Image.Source
+		return src.Pixels != nil || len(src.Data) > 0
+	})
+	app.Advance(motionNav)
+
+	stage := app.Find("id:lightbox-stage")
+	start := core.Point{X: stage.Frame.Size.Width * 0.65, Y: stage.Frame.Size.Height / 2}
+	f := app.Touch("id:lightbox-stage", start)
+	f.Move(core.Point{X: start.X - 10, Y: start.Y})
+	f.Move(core.Point{X: start.X - stage.Frame.Size.Width*0.3, Y: start.Y})
+	app.Advance(0)
+	if app.Exists("id:lightbox-original-progress") {
+		t.Fatal("loading ring showed while a swipe was in progress")
+	}
+	f.Move(core.Point{X: start.X - stage.Frame.Size.Width*0.36, Y: start.Y})
+	f.Lift()
+	app.Advance(0)
+	if cur := a.lightbox.Get(); cur == nil || cur.GalleryIndex != 2 {
+		t.Fatalf("target after swipe = %+v, want gallery index 2", cur)
+	}
+	if app.Exists("id:lightbox-original-progress") {
+		t.Fatal("loading ring showed immediately after the swipe target switch")
+	}
+	stepUntil(t, app, "swipe to settle on the next image", func() bool {
+		return lightboxPageAtRest(t, app, "id:lightbox-page-current")
+	})
+	if app.Exists("id:lightbox-original-progress") {
+		t.Fatal("loading ring flashed right after the swipe settled")
+	}
+	app.Advance(indicatorDelay + 16*time.Millisecond)
+	if !app.Exists("id:lightbox-original-progress") {
+		t.Fatal("loading ring did not appear after the delay while the original still loaded")
+	}
+	unblock()
 }

@@ -69,13 +69,14 @@ func (viewer *lightboxSession) request(a *App) lightboxRequest {
 // display and zoom, even if fetching the original fails.
 type lightboxMedia struct {
 	lightboxRequest
-	source   lightboxSource
-	original *image.RGBA
-	preview  *image.RGBA
-	vector   *core.SVG
-	animated []byte
-	loading  bool
-	err      error
+	source      lightboxSource
+	original    *image.RGBA
+	preview     *image.RGBA
+	previewData []byte // thumbnail bytes shown while the original decodes
+	vector      *core.SVG
+	animated    []byte
+	loading     bool
+	err         error
 }
 
 func resolveLightboxMedia(t *lightboxTarget) lightboxMedia {
@@ -153,7 +154,7 @@ func (a *App) lightboxPicture(cx *core.Scope, viewer *lightboxSession, progress 
 	})
 }
 
-func (a *App) displayedMedia(viewer *lightboxSession, res *core.Resource[lightboxMedia]) lightboxMedia {
+func (a *App) displayedMedia(viewer *lightboxSession, res *core.Resource[lightboxMedia], previews *lightboxPreviewCache) lightboxMedia {
 	req := viewer.request(a)
 	t := req.target
 	m, ok := res.Get()
@@ -186,10 +187,30 @@ func (a *App) displayedMedia(viewer *lightboxSession, res *core.Resource[lightbo
 				m.animated = thumb.Animated
 			}
 			if m.original == nil && m.vector == nil {
-				m.preview = thumb.RGBA
 				if thumb.SVG != nil {
 					m.vector, _ = a.vectors.peek(thumb)
 				}
+				if thumb.RGBA != nil {
+					m.preview = thumb.RGBA
+				}
+				if len(thumb.Still) > 0 && m.preview == nil && len(m.animated) == 0 {
+					m.previewData = thumb.Still
+				}
+			}
+		}
+	}
+	if m.source != lightboxEmpty && m.original == nil && m.vector == nil &&
+		m.preview == nil && len(m.previewData) == 0 && len(m.animated) == 0 {
+		if mi := previews.get(t); mi != nil {
+			switch {
+			case mi.SVG != nil:
+				m.vector, _ = a.vectors.peek(mi)
+			case len(mi.Animated) > 0:
+				m.animated = mi.Animated
+			case len(mi.Still) > 0:
+				m.previewData = mi.Still
+			case mi.RGBA != nil:
+				m.preview = mi.RGBA
 			}
 		}
 	}
@@ -351,12 +372,13 @@ func (a *App) imageLightboxDialog(cx *core.Scope, viewer *lightboxSession, onClo
 	}
 	origProgress := core.NewSignal(cx, mediaProgress{})
 	picture := a.lightboxPicture(cx, viewer, origProgress)
+	previews := newLightboxPreviewCache()
 	// A close cancels the request immediately. Keep its last rendered image
 	// and caption until the modal leaves, including exits without a flight.
 	var displayed lightboxMedia
 	current := core.NewMemoFunc(cx, func() lightboxMedia {
 		if viewer.Get() != nil || displayed.target == nil || displayed.target.IsVideo {
-			displayed = a.displayedMedia(viewer, picture)
+			displayed = a.displayedMedia(viewer, picture, previews)
 		}
 		return displayed
 	}, nil)
@@ -407,6 +429,9 @@ func (a *App) imageLightboxDialog(cx *core.Scope, viewer *lightboxSession, onClo
 		}
 		if len(m.animated) > 0 {
 			return core.ImageSource{Data: m.animated}
+		}
+		if len(m.previewData) > 0 {
+			return core.ImageSource{Data: m.previewData}
 		}
 		if rgba, version := m.pixels(); rgba != nil {
 			return core.ImageSource{Pixels: rgba, Version: version}
@@ -731,10 +756,12 @@ func (a *App) imageLightboxDialog(cx *core.Scope, viewer *lightboxSession, onClo
 			captionCachedReady = false
 			captionCachedSrc = ""
 			captionCachedDoc = textview.Document{}
+			previews.clear()
 		}
 	})
 
 	cx.Cleanup(func() {
+		previews.clear()
 		if enteredOSFullScreen {
 			enteredOSFullScreen = false
 			sawOSFullScreen = false
@@ -766,6 +793,21 @@ func (a *App) imageLightboxDialog(cx *core.Scope, viewer *lightboxSession, onClo
 		}
 	}
 	chrome := newLightboxChrome(cx)
+	// Hold loading indicators until a swipe has settled and the load has
+	// outlasted a short delay, so cached originals do not flash a ring.
+	hasPicture := func(m lightboxMedia) bool {
+		rgba, _ := m.pixels()
+		return rgba != nil || m.vector != nil || len(m.previewData) > 0 || len(m.animated) > 0
+	}
+	origProgressVisible := delayedIndicator(cx, func() bool {
+		m := current.Get()
+		return !pager.busy() && m.source == lightboxMXC && m.loading && len(m.animated) == 0 &&
+			(m.preview != nil || len(m.previewData) > 0 || m.vector != nil)
+	})
+	loadingVisible := delayedIndicator(cx, func() bool {
+		m := current.Get()
+		return !pager.busy() && m.err == nil && m.loading && !hasPicture(m)
+	})
 	visible := func(zone lightboxZone) bool {
 		if shown := videoCtrl.controlsVisible.Get(); shown != nil && touchInput(cx) {
 			return shown.Get()
@@ -1164,7 +1206,12 @@ func (a *App) imageLightboxDialog(cx *core.Scope, viewer *lightboxSession, onClo
 															}
 														},
 														Else: func(*core.Scope) core.Node {
-															return a.mediaProgressRing(origProgress.Get, uiPt(28), uiPt(2.5), func() core.Color { return a.roles().Accent })
+															return core.Show{
+																When: loadingVisible,
+																Then: func(*core.Scope) core.Node {
+																	return a.mediaProgressRing(origProgress.Get, uiPt(28), uiPt(2.5), func() core.Color { return a.roles().Accent })
+																},
+															}
 														},
 													}
 												},
@@ -1174,10 +1221,7 @@ func (a *App) imageLightboxDialog(cx *core.Scope, viewer *lightboxSession, onClo
 									// Determinate progress ring overlay while the original image downloads over a cached thumbnail.
 									// An animation already playing is the whole upload, so it shows no ring.
 									core.Show{
-										When: func() bool {
-											m := current.Get()
-											return m.source == lightboxMXC && m.loading && len(m.animated) == 0 && (m.preview != nil || m.vector != nil)
-										},
+										When: origProgressVisible,
 										Then: func(*core.Scope) core.Node {
 											return core.View{
 												TestID: "lightbox-original-progress",
@@ -1202,11 +1246,11 @@ func (a *App) imageLightboxDialog(cx *core.Scope, viewer *lightboxSession, onClo
 								)
 							},
 						}
-						blankPage := core.View{Style: fillBox}
+						pad := func() core.Points { return lightboxPadding(fullscreen.Get()) }
 						strip := pager.strip(
-							pager.slot(lightboxPagePrev, blankPage),
+							pager.slot(lightboxPagePrev, a.lightboxNeighborPage(cx, func() *lightboxTarget { return neighbors.Get().prev }, pad, previews)),
 							pager.slot(lightboxPageCurrent, currentPage),
-							pager.slot(lightboxPageNext, blankPage),
+							pager.slot(lightboxPageNext, a.lightboxNeighborPage(cx, func() *lightboxTarget { return neighbors.Get().next }, pad, previews)),
 						)
 						return chrome.stage(cx, box, fullscreen.Get,
 							strip,
