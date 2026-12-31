@@ -59,42 +59,63 @@ func TestTypingUpdatesOnlySelectedRoomStrip(t *testing.T) {
 
 func TestMobileReopenWhileTypingKeepsBottom(t *testing.T) {
 	const rid = id.RoomID("!reopen:example.org")
-	a, st, app := newMobileBackTestApp(t, mobileTestEnv(), func(s *state.Store) {
+	env := mobileTestEnv()
+	a, st, app := newMobileBackTestApp(t, env, func(s *state.Store) {
 		s.Rooms[rid] = &state.Room{ID: rid, Name: "Lobby"}
 		msgs := openTestMessages(rid, 60)
 		msgs[len(msgs)-1].Body = "Newest message"
 		s.Timelines[rid] = msgs
 		s.Typing[rid] = []string{"Alice"}
 	})
-	bottom := func() core.Points {
-		t.Helper()
+	var wantGap, wantBottom core.Points
+	for i, step := range []struct {
+		typing string
+		inset  core.Points
+	}{
+		{"Alice", 0}, {"Bob", 0}, {"", 24}, {"Bob", 0}, {"", 0}, {"Alice", 24}, {"Bob", 24}, {"Alice", 0},
+	} {
+		if i > 0 {
+			app.Back()
+			app.Advance(motionNav + motionQuick)
+			if a.selectedRoom.GetUntracked() != "" || a.activePane.GetUntracked() != paneRooms {
+				t.Fatal("back did not return to room list")
+			}
+		}
+		a.selectRoom(rid)
+		app.Advance(0)
+		app.Advance(motionNav / 2)
+		st.WithLock(func(s *state.Store) {
+			if step.typing == "" {
+				delete(s.Typing, rid)
+			} else {
+				s.Typing[rid] = []string{step.typing}
+			}
+		})
+		a.notifyTyping(rid)
+		env.SafeArea.Bottom = step.inset
+		app.SetEnvironment(env)
+		app.Advance(0)
+		app.Advance(motionNav + motionQuick)
 		if !a.chatView.IsRestored() || !a.chatView.IsFollowingBottom() || a.chatView.IsAwayFromBottom() {
-			t.Fatal("timeline did not restore bottom follow")
+			t.Fatalf("open %d: timeline did not restore bottom follow", i)
 		}
 		last := app.Find("text:Newest message").WindowFrame()
-		strip := app.Find("id:chat-typing-strip").WindowFrame()
-		y := last.Origin.Y + last.Size.Height
-		if y > strip.Origin.Y {
-			t.Fatalf("newest message overlaps typing strip: message=%v strip=%v", last, strip)
+		list := app.Find("id:chat-timeline-scroll").WindowFrame()
+		bottom := list.Origin.Y + list.Size.Height
+		stripTop := bottom - uiPt(chatTypingStripHeight)
+		if step.typing != "" {
+			app.Find("text:" + locales.ChatTypingOne(a.rootCx, step.typing))
+			stripTop = app.Find("id:chat-typing-strip").WindowFrame().Origin.Y
+		} else if app.Exists("id:chat-typing-strip") {
+			t.Fatalf("open %d: typing strip did not disappear", i)
 		}
-		return y
-	}
-	a.selectRoom(rid)
-	app.Advance(motionNav + motionQuick)
-	before := bottom()
-	app.Back()
-	app.Advance(motionNav + motionQuick)
-	if a.selectedRoom.GetUntracked() != "" || a.activePane.GetUntracked() != paneRooms {
-		t.Fatal("back did not return to room list")
-	}
-	a.selectRoom(rid)
-	st.WithLock(func(s *state.Store) { s.Typing[rid] = []string{"Carol"} })
-	a.notifyTyping(rid)
-	app.Advance(motionNav + motionQuick)
-	if !app.Exists("text:" + locales.ChatTypingOne(a.rootCx, "Carol")) {
-		t.Fatal("reopened room did not show current typing state")
-	}
-	if after := bottom(); after < before-1 || after > before+1 {
-		t.Fatalf("newest message moved on reopen: before=%v after=%v", before, after)
+		gap := stripTop - (last.Origin.Y + last.Size.Height)
+		if i == 0 {
+			wantGap, wantBottom = gap, bottom
+		}
+		t.Logf("open %d: typing=%q inset=%v bottom=%v gap=%v", i, step.typing, step.inset, bottom, gap)
+		if gap < 0 || gap < wantGap-1 || gap > wantGap+1 || bottom+step.inset != wantBottom {
+			t.Fatalf("open %d: gap=%v bottom=%v, want gap=%v bottom=%v", i, gap, bottom, wantGap, wantBottom-step.inset)
+		}
 	}
 }
