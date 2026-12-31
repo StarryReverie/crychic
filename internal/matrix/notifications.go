@@ -324,9 +324,10 @@ func (s *Service) notificationPicture(roomID id.RoomID, msg *state.Message) medi
 }
 
 type pendingNotification struct {
-	rowID database.EventRowID
-	n     Notification
-	timer *time.Timer
+	rowID     database.EventRowID
+	n         Notification
+	timer     *time.Timer
+	releasing bool
 	// settled closes once the notification was shown or dropped.
 	settled chan struct{}
 }
@@ -350,8 +351,10 @@ type notificationQueue struct {
 	handler NotificationHandler
 	wait    time.Duration
 
-	mu      sync.Mutex
-	pending map[notificationTarget]*pendingNotification
+	// Serialize delivery with dismissals without holding mu across handler calls.
+	delivery sync.Mutex
+	mu       sync.Mutex
+	pending  map[notificationTarget]*pendingNotification
 }
 
 func newNotificationQueue() *notificationQueue {
@@ -359,6 +362,8 @@ func newNotificationQueue() *notificationQueue {
 }
 
 func (q *notificationQueue) show(n Notification) {
+	q.delivery.Lock()
+	defer q.delivery.Unlock()
 	q.mu.Lock()
 	q.dropLocked(n.target())
 	q.mu.Unlock()
@@ -382,9 +387,11 @@ func (q *notificationQueue) release(roomID id.RoomID, rowID database.EventRowID,
 	q.mu.Lock()
 	var p *pendingNotification
 	for t, held := range q.pending {
-		if t.room == roomID && held.rowID == rowID {
+		if t.room == roomID && held.rowID == rowID && !held.releasing {
 			p = held
-			delete(q.pending, t)
+			// Keep the entry visible to settle and dismiss while building the preview.
+			p.releasing = true
+			p.timer.Stop()
 			break
 		}
 	}
@@ -392,19 +399,32 @@ func (q *notificationQueue) release(roomID id.RoomID, rowID database.EventRowID,
 	if p == nil {
 		return
 	}
-	defer close(p.settled)
-	p.timer.Stop()
 	n := p.n
-	if update != nil && !update(&n) {
+	show := update == nil || update(&n)
+	q.delivery.Lock()
+	defer q.delivery.Unlock()
+	q.mu.Lock()
+	target := p.n.target()
+	if q.pending[target] != p {
+		q.mu.Unlock()
 		return
 	}
-	if h := q.recipient(); h != nil {
+	h := q.handler
+	q.mu.Unlock()
+	if show && h != nil {
 		h.OnNotification(n)
 	}
+	q.mu.Lock()
+	if q.pending[target] == p {
+		q.dropLocked(target)
+	}
+	q.mu.Unlock()
 }
 
 // dismiss drops the notifications of roomID and its threads.
 func (q *notificationQueue) dismiss(roomID id.RoomID) {
+	q.delivery.Lock()
+	defer q.delivery.Unlock()
 	q.mu.Lock()
 	for t := range q.pending {
 		if t.room == roomID {

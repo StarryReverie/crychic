@@ -119,6 +119,44 @@ func TestNotificationQueueDismissDropsHeldNotification(t *testing.T) {
 	})
 }
 
+func TestNotificationQueueDismissDuringDecryption(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q, rec := testQueue(time.Hour)
+		q.hold(7, Notification{RoomID: testRoom, ThreadRoot: "$thread"})
+		resume := make(chan struct{})
+		go q.release(testRoom, 7, func(n *Notification) bool {
+			<-resume
+			return true
+		})
+		synctest.Wait()
+		q.dismiss(testRoom)
+		close(resume)
+		synctest.Wait()
+		if len(rec.shown) != 0 {
+			t.Fatal("decryption restored a dismissed notification")
+		}
+	})
+}
+
+func TestNotificationQueueSettleDuringDecryption(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		q, rec := testQueue(time.Second)
+		q.hold(7, Notification{RoomID: testRoom})
+		go q.release(testRoom, 7, func(n *Notification) bool {
+			time.Sleep(2 * time.Second)
+			n.Messages = []NotificationMessage{{EventID: "$decrypted"}}
+			return true
+		})
+		synctest.Wait()
+		q.settle(t.Context())
+		if len(rec.shown) != 1 || (<-rec.shown).Latest().EventID != "$decrypted" {
+			t.Fatal("background catch-up finished before the decrypted notification was delivered")
+		}
+	})
+}
+
 func TestNotificationQueueDropsHeldNotificationWithoutPreview(t *testing.T) {
 	t.Parallel()
 	q, rec := testQueue(time.Hour)
