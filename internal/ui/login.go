@@ -462,9 +462,15 @@ func (a *App) loginView(cx *core.Scope) core.Node {
 		},
 	})
 
+	// Android and iOS scroll the focused field above the keyboard using its
+	// pre-layout position. Shrinking the viewport would also recenter the form.
+	bodyStyle := core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}
+	if !isMobilePlatform(cx) {
+		bodyStyle.MarginEnv.Bottom = core.EnvKeyboard
+	}
 	return core.View{
 		StyleFunc: func() core.Style {
-			return core.Style{
+			style := core.Style{
 				Position:   core.Relative,
 				FlexGrow:   1,
 				Width:      core.Pct(100),
@@ -474,6 +480,11 @@ func (a *App) loginView(cx *core.Scope) core.Node {
 				PaddingEnv: core.EnvAll(core.EnvSafeArea),
 				Background: a.roles().View,
 			}
+			if isMobilePlatform(cx) {
+				style.PaddingEnv.Bottom = core.EnvNone
+				style.Padding.Bottom = cx.Env().SafeArea().Bottom
+			}
+			return style
 		},
 		Children: []core.Node{
 			setupBackdrop(a.roles),
@@ -545,11 +556,7 @@ func (a *App) loginView(cx *core.Scope) core.Node {
 			// Centered AdwClamp directly on window canvas
 			core.Scroll{
 				TestID: "login-body",
-				Style: core.Style{
-					FlexGrow:  1,
-					MinHeight: core.Pt(0),
-					MarginEnv: core.EnvEdges{Bottom: core.EnvKeyboard},
-				},
+				Style:  bodyStyle,
 				Children: []core.Node{core.View{
 					Style: core.Style{
 						MinHeight:      core.Pct(100),
