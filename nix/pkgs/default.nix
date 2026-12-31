@@ -25,20 +25,27 @@ final: prev: {
   crychic-tinyasr-portable = final.callPackage ./crychic-tinyasr/portable.nix { };
   iphoneos-sdk = final.callPackage ./iphoneos-sdk/package.nix { };
 
-  # image-webp 0.2.4 in glycin 2.2.3 corrupts animated WebP after background
-  # disposal before an opaque lossy frame (image-rs/image-webp#178, fixed in
-  # 0.2.5). Drop once nixpkgs' glycin-loaders ships image-webp >= 0.2.5.
+  # Backport image-rs/image-webp#178 (fixed in 0.2.5) without pinning nixpkgs' cargoDeps.
   glycin-loaders =
     let
-      patch = ./glycin-loaders/image-webp-0.2.5.patch;
+      frameDisposalPatch = final.fetchpatch {
+        name = "image-webp-fix-frame-disposal.patch";
+        url = "https://github.com/image-rs/image-webp/commit/28bed2274df92d600a823004e2fedd498ead4619.patch";
+        hash = "sha256-5yorFOI872qKsY01XV6/LsXOWMnSEVGks77Td5aGlpA=";
+      };
     in
     prev.glycin-loaders.overrideAttrs (old: {
-      patches = (old.patches or [ ]) ++ [ patch ];
-      cargoDeps = final.rustPlatform.fetchCargoVendor {
-        inherit (old) pname version src;
-        patches = (old.patches or [ ]) ++ [ patch ];
-        hash = "sha256-yy34bj3RJIgJoEU2gj5b4I662hpMrp/bq0UpapP8pts=";
-      };
+      postPatch = (old.postPatch or "") + ''
+        for crate in "$cargoDepsCopy"/{,source-registry-*/}image-webp-0.2.4; do
+          [ -d "$crate" ] || continue
+          patch -d "$crate" -p1 < ${frameDisposalPatch}
+          checksum="$crate/.cargo-checksum.json"
+          ${final.buildPackages.jq}/bin/jq \
+            --arg hash "$(sha256sum "$crate/src/extended.rs" | cut -d' ' -f1)" \
+            '.files["src/extended.rs"] = $hash' "$checksum" > "$checksum.tmp"
+          mv "$checksum.tmp" "$checksum"
+        done
+      '';
     });
 
   # valgrind 3.28.0's configure aborts when cross compiling (KDE bug 527723,
