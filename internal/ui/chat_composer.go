@@ -635,9 +635,8 @@ func (a *App) chatComposer(cx *core.Scope, cs *composerState, layout composerLay
 	}
 	// Keep the editor mounted so a temporary toolbar preserves the draft and selection.
 	return core.View{
-		Ref:      area,
-		OnLayout: func(core.Bounds) { composerHandle.reanchorSuggestions() },
-		Style:    core.Style{FlexShrink: core.NoShrink},
+		Ref:   area,
+		Style: core.Style{FlexShrink: core.NoShrink},
 		Children: []core.Node{
 			layout.replacement,
 			core.View{

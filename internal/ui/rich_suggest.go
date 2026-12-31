@@ -62,7 +62,22 @@ func (a *App) composerRichSuggest(
 		}
 		return itemsFn(suggest.Trigger(), suggest.Query())
 	}, nil)
-	shown := func() bool { return suggest.Open() && len(items.Get()) > 0 }
+	shown := core.NewMemo(cx, func() bool { return suggest.Open() && len(items.Get()) > 0 }).Get
+
+	// Keyboard and window changes move the trigger without an edit. Read its
+	// page position after the dock has committed the new layout.
+	cx.Effect(func() {
+		if !shown() {
+			return
+		}
+		_ = cx.Env().KeyboardHeight()
+		_ = cx.Env().Window()
+		handle.boxRef.Measure(func(_, _ core.Bounds, ok bool) {
+			if ok && shown() {
+				handle.reanchorSuggestions()
+			}
+		})
+	})
 
 	list := base.SuggestList{
 		Suggest:    suggest,
@@ -135,13 +150,8 @@ func (a *App) composerRichSuggest(
 	return plugins, core.Group{list, escape}, shown
 }
 
-// Moving the dock with the keyboard changes the trigger's page position
-// without changing the editor's text or its local layout.
 func (h *richEditorHandle) reanchorSuggestions() {
 	suggest := h.suggest.Suggest
-	if !suggest.Open() {
-		return
-	}
 	for _, spec := range composerRichSuggestSpecs {
 		if spec.trigger != suggest.Trigger() {
 			continue
