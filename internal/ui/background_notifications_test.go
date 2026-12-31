@@ -50,7 +50,7 @@ func TestBackgroundRefreshRelaxesWhenUnifiedPushActive(t *testing.T) {
 	mobile.OnPush(func(*mobile.PushRun) error { return nil })
 	t.Cleanup(func() { mobile.OnPush(nil) })
 	ntfy := mobile.PushDistributor{ID: "io.heckel.ntfy", Name: "ntfy"}
-	a, _, alice, _, app := newMultiAccountTestAppWith(t, &secretstoretest.Memory{},
+	a, _, alice, bob, app := newMultiAccountTestAppWith(t, &secretstoretest.Memory{},
 		nsgotest.BackgroundRefresh(),
 		nsgotest.Push(ntfy),
 		nsgotest.Environment(androidWith(core.LifecycleActive)))
@@ -65,19 +65,29 @@ func TestBackgroundRefreshRelaxesWhenUnifiedPushActive(t *testing.T) {
 	// Distributor selected but pending endpoint: stays at 15m polling.
 	a.savePrefs(func(p *config.Preferences) { p.PushDistributor = ntfy.ID })
 	waitUntil(t, app, "registered pending", func() bool {
-		_, ok := app.PushRegistrations()[alice.ID]
-		return ok
+		return len(app.PushRegistrations()) == 2
 	})
 	scheduled("pending push keeps 15m refresh", core.MinBackgroundRefreshInterval)
 
-	// Distributor confirms endpoint: relaxes to 3h fallback.
-	if err := app.DeliverPush(t.Context(), mobile.PushEvent{
-		Kind: mobile.PushRegistered, Instance: alice.ID, Endpoint: "https://ntfy.sh/up1",
-	}); err != nil {
+	if err := app.DeliverPush(t.Context(),
+		mobile.PushEvent{Kind: mobile.PushRegistered, Instance: alice.ID, Endpoint: "https://ntfy.sh/up1"},
+		mobile.PushEvent{Kind: mobile.PushRegistered, Instance: bob.ID, Endpoint: "https://ntfy.sh/up2"},
+	); err != nil {
 		t.Fatal(err)
 	}
 	a.OnPushRegistered()
-	scheduled("active push relaxes to 3h fallback", pushFallbackRefreshInterval)
+	scheduled("both accounts covered by push", pushFallbackRefreshInterval)
+
+	if err := app.DeliverPush(t.Context(), mobile.PushEvent{Kind: mobile.PushUnregistered, Instance: bob.ID}); err != nil {
+		t.Fatal(err)
+	}
+	app.SetEnvironment(androidWith(core.LifecycleBackground))
+	app.Settle()
+	app.SetEnvironment(androidWith(core.LifecycleActive))
+	scheduled("Bob lost push while away", core.MinBackgroundRefreshInterval)
+	bob.Prefs.SetNotificationsEnabled(false)
+	a.NotifyStateChanged()
+	scheduled("only Alice still needs push", pushFallbackRefreshInterval)
 
 	// Turning push off returns to 15m polling.
 	a.savePrefs(func(p *config.Preferences) { p.PushDistributor = "" })

@@ -5,7 +5,6 @@ package ui
 
 import (
 	"cmp"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,8 +27,8 @@ const pushFallbackRefreshInterval = 3 * time.Hour
 
 // keepNotifyingInBackground has Android start the app now and then while an
 // account shows notifications, as none arrive once the system has ended it,
-// and saves the language to show them in. When UnifiedPush has an active
-// registration, it relaxes periodic polling to pushFallbackRefreshInterval.
+// and saves the language to show them in. The schedule covers all accounts,
+// so it can slow down only when push reaches every account that notifies.
 func (a *App) keepNotifyingInBackground(cx *core.Scope) {
 	if cx.Env().OS() != core.OSAndroid || !cx.Env().CanBackgroundRefresh() {
 		return
@@ -53,21 +52,20 @@ func (a *App) keepNotifyingInBackground(cx *core.Scope) {
 		}
 		_ = a.notifyPrefs.Get()
 		chosen := a.prefs.Get().PushDistributor
-		pushActive := a.push.active != nil && a.push.active.Get()
+		_ = a.push.stateRev.Get()
 		if a.accounts == nil {
 			return
 		}
-		notifies := slices.ContainsFunc(a.accounts.Sessions(), func(s *matrix.AccountSession) bool {
-			return s.Prefs.Get().Notifications.Enabled
-		})
 		var interval time.Duration
-		switch {
-		case !notifies:
-			interval = 0
-		case chosen != "" && pushActive:
+		for _, s := range a.accounts.Sessions() {
+			if !s.Prefs.Get().Notifications.Enabled {
+				continue
+			}
+			if !a.push.activeFor(s.ID, chosen) {
+				interval = core.MinBackgroundRefreshInterval
+				break
+			}
 			interval = pushFallbackRefreshInterval
-		default:
-			interval = core.MinBackgroundRefreshInterval
 		}
 		if known && interval == time.Duration(wanted.Load()) {
 			return

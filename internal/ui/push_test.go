@@ -155,7 +155,7 @@ func TestPushStatusRetryAndBackgroundControls(t *testing.T) {
 	ntfy := mobile.PushDistributor{ID: "io.heckel.ntfy", Name: "ntfy"}
 	selfSt := nsgoandroid.BackgroundStatus{IgnoringBatteryOptimizations: false, BackgroundRestricted: false}
 	distSt := nsgoandroid.BackgroundStatus{IgnoringBatteryOptimizations: false}
-	a, _, alice, _, app := newMultiAccountTestAppWith(t, &secretstoretest.Memory{},
+	a, _, alice, bob, app := newMultiAccountTestAppWith(t, &secretstoretest.Memory{},
 		nsgotest.Push(ntfy),
 		nsgotest.AndroidBackgroundControl(selfSt, map[string]nsgoandroid.BackgroundStatus{ntfy.ID: distSt}),
 		nsgotest.Environment(androidWith(core.LifecycleActive)))
@@ -178,9 +178,19 @@ func TestPushStatusRetryAndBackgroundControls(t *testing.T) {
 		return ok
 	})
 
-	// Once distributor returns an endpoint, status turns Active and Retry hides.
+	// Retry remains available until every requested account has an endpoint.
 	if err := app.DeliverPush(t.Context(), mobile.PushEvent{
 		Kind: mobile.PushRegistered, Instance: alice.ID, Endpoint: "https://ntfy.sh/up1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.OnPushRegistered()
+	waitUntil(t, app, "Alice active", func() bool { return a.push.activeFor(alice.ID, ntfy.ID) })
+	if !app.Exists("id:settings-push-retry") {
+		t.Fatal("retry hidden while Bob is pending")
+	}
+	if err := app.DeliverPush(t.Context(), mobile.PushEvent{
+		Kind: mobile.PushRegistered, Instance: bob.ID, Endpoint: "https://ntfy.sh/up2",
 	}); err != nil {
 		t.Fatal(err)
 	}

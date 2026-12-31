@@ -38,7 +38,6 @@ type pushRegistrations struct {
 
 	// Signals observed by Settings UI and adaptive background refresh (UI thread).
 	stateRev *core.Signal[int]
-	active   *core.Signal[bool]
 	regs     []mobile.PushRegistration
 
 	// mu guards wanted: the app each account is to be registered with, by the
@@ -55,9 +54,6 @@ func (r *pushRegistrations) ensureSignals(cx *core.Scope) {
 	if r.stateRev == nil {
 		r.stateRev = core.NewSignal(cx, 0)
 	}
-	if r.active == nil {
-		r.active = core.NewSignal(cx, false)
-	}
 }
 
 func (r *pushRegistrations) bumpState() {
@@ -66,13 +62,29 @@ func (r *pushRegistrations) bumpState() {
 	}
 }
 
-func (r *pushRegistrations) hasActiveFor(distributor string) bool {
+func (r *pushRegistrations) activeFor(account, distributor string) bool {
 	if distributor == "" {
 		return false
 	}
 	return slices.ContainsFunc(r.regs, func(reg mobile.PushRegistration) bool {
-		return reg.Distributor == distributor && reg.Active
+		return reg.Instance == account && reg.Distributor == distributor && reg.Active
 	})
+}
+
+func (r *pushRegistrations) allRegistered(distributor string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	anyWanted := false
+	for account, app := range r.wanted {
+		if app == "" {
+			continue
+		}
+		if app != distributor || !r.activeFor(account, distributor) {
+			return false
+		}
+		anyWanted = true
+	}
+	return anyWanted
 }
 
 func pushSupported(*core.Scope) bool { return mobile.PushSupported() }
@@ -111,9 +123,6 @@ func (a *App) keepPushRegistered(cx *core.Scope) {
 			lastChosen = chosen
 			a.push.lastFailure = ""
 			a.push.refused = false
-			if a.push.active != nil {
-				a.push.active.Set(a.push.hasActiveFor(chosen))
-			}
 			a.push.bumpState()
 		}
 		accounts := a.accounts
@@ -163,13 +172,9 @@ func (a *App) refreshPushRegistrations() {
 		a.postToRoot(func(cx *core.Scope) {
 			a.push.regs = regs
 			chosen := a.prefs.Get().PushDistributor
-			active := a.push.hasActiveFor(chosen)
-			if active {
+			if a.push.allRegistered(chosen) {
 				a.push.refused = false
 				a.push.lastFailure = ""
-			}
-			if a.push.active != nil && a.push.active.GetUntracked() != active {
-				a.push.active.Set(active)
 			}
 			a.push.bumpState()
 		})
@@ -370,7 +375,7 @@ func (a *App) pushGroup(cx *core.Scope, disabled func() bool) core.Node {
 }
 
 func (a *App) pushStatusRow(cx *core.Scope, chosenID string, chosen mobile.PushDistributor) core.Node {
-	active := a.push.hasActiveFor(chosenID)
+	active := a.push.allRegistered(chosenID)
 	appName := chosen.Name
 	if appName == "" {
 		appName = chosenID
