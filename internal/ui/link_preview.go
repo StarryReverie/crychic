@@ -214,39 +214,29 @@ func (a *App) trackURLPreview(cx *core.Scope, key func() (urlPreviewKey, bool)) 
 // of it.
 func (a *App) linkPreviewCard(cx *core.Scope, msgAt func() *state.Message) (core.Node, func() bool) {
 	fetched := a.trackURLPreview(cx, func() (urlPreviewKey, bool) { return a.urlPreviewKey(msgAt()) })
-	// Async fetched previews wait while the user is actively dragging or
-	// coasting in momentum so a newly loaded card never shifts rows mid-glide.
-	// Bundled and already-cached previews are reserved on frame 1 and show
-	// immediately.
-	displayedFetched := core.NewSignal[*state.LinkPreview](cx, nil)
-	cx.Effect(func() {
-		p, ok := fetched.Get()
-		held := a.chatView != nil && a.chatView.IsMotionHeld()
-		if !ok {
-			displayedFetched.Set(nil)
-			return
-		}
-		if !held || p == nil {
-			displayedFetched.Set(p)
-		}
-	})
-	previewAt := func() *state.LinkPreview {
+	// Recycled rows can use a cache hit on their first frame. Once a row is
+	// visible, neither a completed fetch nor a cache refresh may resize it
+	// under the user's finger or during momentum.
+	var shownKey urlPreviewKey
+	var shown *state.LinkPreview
+	previewAt := core.NewMemo(cx, func() *state.LinkPreview {
 		m := msgAt()
-		if p := linkPreviewOf(m); p != nil {
-			return p
-		}
-		k, ok := a.urlPreviewKey(m)
+		key, ok := a.urlPreviewKey(m)
 		if !ok {
-			return nil
+			shownKey, shown = urlPreviewKey{}, nil
+			return linkPreviewOf(m)
 		}
-		if p := displayedFetched.Get(); p != nil && p.URL == k.url {
-			return p
+		if a.chatView != nil && a.chatView.IsMotionHeld() && key == shownKey {
+			return shown
 		}
-		// The fetch has not reported yet (or is held during scroll motion);
-		// a cached preview shows on the first frame instead of growing the row
-		// a frame later.
-		return a.urlPreviewService().PeekURLPreview(k.url)
-	}
+		shownKey = key
+		if p, ok := fetched.Get(); ok && p != nil && p.URL == key.url {
+			shown = p
+		} else {
+			shown = a.urlPreviewService().PeekURLPreview(key.url)
+		}
+		return shown
+	}).Get
 	visible := func() bool { return previewAt() != nil }
 	node := core.Show{
 		When: visible,

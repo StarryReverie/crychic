@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 	"maunium.net/go/mautrix/id"
 
@@ -96,6 +97,48 @@ func (s *stubURLPreviewService) URLPreviewRetryAfter(string) (time.Duration, boo
 	return s.retryDelay, true
 }
 func (s *stubURLPreviewService) URLPreviewRetryGeneration() uint64 { return s.retryGen.Load() }
+
+func TestChatPreviewWaitsForScrollToSettle(t *testing.T) {
+	const rid = id.RoomID("!motion:example.org")
+	const url = "https://example.org/post"
+	a, _, app := newMobileBackTestApp(t, mobileTestEnv(), func(s *state.Store) {
+		s.Account.UserID = "@alice:example.org"
+		s.Rooms[rid] = &state.Room{ID: rid, Name: "Lobby"}
+		msgs := openTestMessages(rid, 60)
+		msgs[58].Body, msgs[58].PreviewURL = url, url
+		s.Timelines[rid] = msgs
+	})
+	stub := &stubURLPreviewService{failFirst: 1}
+	a.urlPreviewHook = stub
+	a.selectRoom(rid)
+	app.Advance(motionNav)
+	waitUntilUI(t, app, 20*time.Millisecond, 2*time.Second, func() bool { return stub.calls.Load() == 1 })
+	if app.Exists("id:link-preview") {
+		t.Fatal("unexpected preview before cache fill")
+	}
+	a.chatView.OnDragStart(rid)
+	app.Advance(0)
+	// A second request cached this URL while the list was moving.
+	stub.mu.Lock()
+	stub.cached = map[string]*state.LinkPreview{url: {URL: url, Title: "Preview"}}
+	stub.mu.Unlock()
+	a.NotifyStateChanged()
+	app.Advance(0)
+	if app.Exists("id:link-preview") {
+		t.Error("cached card grew the row under the finger")
+	}
+	a.chatView.OnDragEnd(rid, core.ScrollEvent{})
+	a.chatView.OnMomentumStart()
+	app.Advance(0)
+	if app.Exists("id:link-preview") {
+		t.Error("cached card grew the row during momentum")
+	}
+	a.chatView.OnMomentumEnd()
+	app.Advance(0)
+	if !app.Exists("id:link-preview") {
+		t.Error("cached card still hidden after scrolling")
+	}
+}
 
 func TestLinkPreviewCardAutoRetriesAndRecovers(t *testing.T) {
 	rid := id.RoomID("!links-retry:example.org")
