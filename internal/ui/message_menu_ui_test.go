@@ -160,6 +160,7 @@ func TestGalleryAndAttachmentPaneUnifiedContextMenus(t *testing.T) {
 	// Right-clicking an item in the Attachments pane omits message reactions/delete and offers Jump to Message.
 	a.rightPane.Set("attachments")
 	app.Settle()
+	waitUntil(t, app, "attachment pane index", func() bool { return app.Exists("text:Media (1)") })
 	app.RightClick("label:View image >> nth=1")
 	app.Advance(0)
 	if app.Exists("role:menu >> text:👍") || app.Exists("role:menu >> label:Delete") {

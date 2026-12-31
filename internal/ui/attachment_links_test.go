@@ -124,6 +124,7 @@ func TestAttachmentLinksSocialPreview(t *testing.T) {
 	a.toggleRightPane("attachments")
 	app.Settle()
 
+	waitUntil(t, app, "link index", func() bool { return app.Exists("text:Links (3)") })
 	app.Press("text:Links (3)")
 	app.Settle()
 

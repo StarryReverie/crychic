@@ -140,7 +140,7 @@ func TestGalleryAttachmentPaneAndReplacement(t *testing.T) {
 	a, app, msg := galleryTestApp(t, false)
 	a.toggleRightPane("attachments")
 	app.Settle()
-	app.Find("text:Media (3)")
+	waitUntil(t, app, "gallery index", func() bool { return app.Exists("text:Media (3)") })
 	app.Press("text:Files (2)")
 	if len(app.QueryMounted("text:audio.ogg")) != 2 {
 		t.Fatal("audio not shown in both panels")
@@ -151,7 +151,8 @@ func TestGalleryAttachmentPaneAndReplacement(t *testing.T) {
 	})
 	a.NotifyStateChanged()
 	app.Settle()
-	if len(app.QueryMounted("text:new.pdf")) != 2 || len(app.QueryMounted("label:View image")) != 0 || len(app.QueryMounted("text:audio.ogg")) != 0 {
+	waitUntil(t, app, "edited gallery index", func() bool { return len(app.QueryMounted("text:new.pdf")) == 2 })
+	if len(app.QueryMounted("label:View image")) != 0 || len(app.QueryMounted("text:audio.ogg")) != 0 {
 		t.Fatal("items stayed stale after a gallery-only edit")
 	}
 }
@@ -165,6 +166,7 @@ func TestGalleryRepeatedTilesInAttachmentPane(t *testing.T) {
 	a.NotifyStateChanged()
 	a.toggleRightPane("attachments")
 	app.Settle()
+	waitUntil(t, app, "repeated gallery index", func() bool { return app.Exists("text:Media (4)") })
 	tiles := app.QueryMounted("label:View image")
 	if len(tiles) != 8 {
 		t.Fatalf("expected four tiles per panel, got %d total", len(tiles))

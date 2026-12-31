@@ -5,6 +5,7 @@ package ui
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strconv"
@@ -47,29 +48,30 @@ func (item linkAttachment) key() string {
 	return strconv.Itoa(item.index) + ":" + cmp.Or(string(item.parent.EventID), item.parent.TransactionID)
 }
 
+func attachmentLinkBody(m *state.Message) string {
+	if m == nil || m.IsRedacted || m.DecryptionError != "" || m.UnsupportedType != "" || m.Unrenderable {
+		return ""
+	}
+	switch event.MessageType(m.MsgType) {
+	case event.MsgText, event.MsgNotice, event.MsgEmote:
+		return cmp.Or(m.FormattedBody, m.Body)
+	}
+	return ""
+}
+
 // messageLinks returns the web links m's text shows, in order and each
 // once, read through the same link rewriting its row renders with, so
 // Matrix permalinks stay pills and are left out.
 func messageLinks(m *state.Message) []string {
-	if m == nil || m.IsRedacted || m.DecryptionError != "" || m.UnsupportedType != "" || m.Unrenderable {
-		return nil
-	}
-	switch event.MessageType(m.MsgType) {
-	case event.MsgText, event.MsgNotice, event.MsgEmote:
-	default:
+	body := attachmentLinkBody(m)
+	if !strings.Contains(body, "http") {
 		return nil
 	}
 	var doc textview.Document
 	if isFormattedMessage(m) {
-		if !strings.Contains(m.FormattedBody, "http") {
-			return nil
-		}
-		doc = mxhtml.Parse(m.FormattedBody)
+		doc = mxhtml.Parse(body)
 	} else {
-		if !strings.Contains(m.Body, "http") {
-			return nil
-		}
-		doc = plainTextLinksDocument(m.Body)
+		doc = plainTextLinksDocument(body)
 	}
 	var urls []string
 	mapDocumentInlines(rewriteDocumentLinks(doc), func(inlines []textview.Inline) []textview.Inline {
@@ -91,77 +93,131 @@ type mediaGridRow struct {
 	items   [mediaGridColumns]attachment
 }
 
+type attachmentSource struct {
+	roomID id.RoomID
+	rev    uint64
+	count  int
+}
+
+type attachmentIndex struct {
+	roomID       id.RoomID
+	media, files []attachment
+	links        []linkAttachment
+}
+
+func (out *attachmentIndex) add(m *state.Message) {
+	if len(m.Gallery) > 0 {
+		for index, media := range m.Gallery {
+			item := attachment{m, index}
+			if galleryVisual(media) {
+				out.media = append(out.media, item)
+			} else {
+				out.files = append(out.files, item)
+			}
+		}
+	} else if isViewerMessage(m) {
+		out.media = append(out.media, attachment{parent: m})
+	} else if isAttachmentMessage(m) {
+		out.files = append(out.files, attachment{parent: m})
+	}
+	for index, u := range messageLinks(m) {
+		out.links = append(out.links, linkAttachment{m, index, u})
+	}
+}
+
+// Copy candidates in bounded batches. Store writers mutate messages in place;
+// parsing links and probing media formats must never hold the store lock.
+func (src attachmentSource) load(ctx context.Context, store *state.Store) (*attachmentIndex, error) {
+	out := &attachmentIndex{roomID: src.roomID}
+	const batchSize = 128
+	var batch [batchSize]*state.Message
+	for end := src.count; end > 0; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		start := max(0, end-batchSize)
+		items := batch[:0]
+		stale := false
+		store.WithRLock(func(st *state.Store) {
+			timeline := st.Timelines[src.roomID]
+			if st.TimelineRev[src.roomID] != src.rev || len(timeline) != src.count {
+				stale = true
+				return
+			}
+			for i := end - 1; i >= start; i-- {
+				m := timeline[i]
+				if m == nil || m.IsRedacted {
+					continue
+				}
+				if m.MediaMXC == "" && len(m.Gallery) == 0 && !strings.Contains(attachmentLinkBody(m), "http") {
+					continue
+				}
+				msg := cloneMessageSnapshot(m)
+				msg.Gallery = slices.Clone(m.Gallery)
+				items = append(items, msg)
+			}
+		})
+		if stale {
+			return nil, context.Canceled
+		}
+		for _, m := range items {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			out.add(m)
+		}
+		end = start
+	}
+	return out, nil
+}
+
+func attachmentList[T comparable](items func() []T, key func(T) string, render func(*core.Scope, func() T) core.Node) core.List {
+	return core.List{
+		Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0), Padding: core.All(uiPt(8))},
+		Count: func() int { return len(items()) },
+		Key:   func(i int) any { return key(items()[i]) },
+		Row: func(cx *core.Scope, row core.ListRow) core.Node {
+			item := core.NewMemo(cx, func() T {
+				list, i := items(), row.Index()
+				if i < 0 || i >= len(list) {
+					var zero T
+					return zero
+				}
+				return list[i]
+			})
+			return render(cx, item.Get)
+		},
+	}
+}
+
 // attachmentsPaneBody builds the shared Media/Files/Links content used in both the
 // right sidebar and the narrow-window popup.
 func (a *App) attachmentsPaneBody(cx *core.Scope, tileHeight func() core.Points) []core.Node {
 	activeTab := core.NewSignal(cx, attachTabMedia)
-
-	type attachSnap struct {
-		roomID id.RoomID
-		rev    uint64
-		media  []attachment
-		files  []attachment
-		links  []linkAttachment
-	}
-
-	snapMemo := core.NewMemoFunc(cx, func() attachSnap {
+	source := core.NewMemo(cx, func() attachmentSource {
 		rid := a.selectedRoom.Get()
-		var out attachSnap
-		out.roomID = rid
-		if rid == "" {
-			return out
-		}
-		withActiveTimelineStore(a, func(st *state.Store) {
-			out.rev = st.TimelineRev[rid]
-			tl := st.Timelines[rid]
-			for i := len(tl) - 1; i >= 0; i-- {
-				m := tl[i]
-				if m == nil || m.IsRedacted {
-					continue
-				}
-				if len(m.Gallery) > 0 {
-					parent := *m
-					for index, media := range parent.Gallery {
-						item := attachment{&parent, index}
-						if galleryVisual(media) {
-							out.media = append(out.media, item)
-						} else {
-							out.files = append(out.files, item)
-						}
-					}
-				} else if isViewerMessage(m) {
-					out.media = append(out.media, attachment{parent: m})
-				} else if isAttachmentMessage(m) {
-					out.files = append(out.files, attachment{parent: m})
-				}
-				for index, u := range messageLinks(m) {
-					out.links = append(out.links, linkAttachment{m, index, u})
-				}
-			}
+		return readActiveTimeline(a, func(st *state.Store) attachmentSource {
+			return attachmentSource{roomID: rid, rev: st.TimelineRev[rid], count: len(st.Timelines[rid])}
 		})
-		return out
-	}, func(x, y attachSnap) bool {
-		return x.roomID == y.roomID && x.rev == y.rev
 	})
-
-	mediaRows := func() []mediaGridRow {
-		imgs := snapMemo.Get().media
-		rows := make([]mediaGridRow, 0, (len(imgs)+mediaGridColumns-1)/mediaGridColumns)
-		for i := 0; i < len(imgs); i += mediaGridColumns {
-			row := mediaGridRow{key: imgs[i].key(), columns: mediaGridColumns}
-			copy(row.items[:], imgs[i:])
-			rows = append(rows, row)
+	index := core.NewResource(cx, func() (attachmentSource, bool) {
+		src := source.Get()
+		return src, src.roomID != ""
+	}, func(ctx context.Context, src attachmentSource, _ core.ResourceInfo) (*attachmentIndex, error) {
+		return src.load(ctx, a.store)
+	})
+	// Keep this room's rows mounted during refreshes, never across rooms.
+	var empty attachmentIndex
+	current := func() *attachmentIndex {
+		data, ok := index.Get()
+		if !ok || data.roomID != a.selectedRoom.Get() {
+			return &empty
 		}
-		return rows
+		return data
 	}
-
-	fileList := func() []attachment {
-		return snapMemo.Get().files
-	}
-
-	linkList := func() []linkAttachment {
-		return snapMemo.Get().links
-	}
+	mediaItems := func() []attachment { return current().media }
+	fileItems := func() []attachment { return current().files }
+	linkItems := func() []linkAttachment { return current().links }
 
 	tabButton := func(tab attachTab, label func() string, countFn func() int) core.Node {
 		return core.View{
@@ -217,17 +273,18 @@ func (a *App) attachmentsPaneBody(cx *core.Scope, tileHeight func() core.Points)
 			Then: func(cx *core.Scope) core.Node {
 				return core.Show{
 					When: func() bool { return countFn() > 0 },
-					Then: func(cx *core.Scope) core.Node {
-						return core.Scroll{
-							Style:    core.Style{FlexGrow: 1, MinHeight: core.Pt(0)},
-							Children: []core.Node{list(cx)},
-						}
-					},
+					Then: list,
 					Else: func(cx *core.Scope) core.Node {
 						return core.View{
 							Style: core.Style{FlexGrow: 1, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
 							Children: []core.Node{
-								a.adwStatusPageFunc(cx, emptyIcon, func() string { return emptyTitle(cx) }, func() string { return emptyDesc(cx) }),
+								core.Show{
+									When: func() bool { return current() == &empty && index.Loading() },
+									Then: adwRowSpinner,
+									Else: func(cx *core.Scope) core.Node {
+										return a.adwStatusPageFunc(cx, emptyIcon, func() string { return emptyTitle(cx) }, func() string { return emptyDesc(cx) })
+									},
+								},
 							},
 						}
 					},
@@ -236,9 +293,9 @@ func (a *App) attachmentsPaneBody(cx *core.Scope, tileHeight func() core.Points)
 		}
 	}
 
-	mediaCount := func() int { return len(snapMemo.Get().media) }
-	fileCount := func() int { return len(snapMemo.Get().files) }
-	linkCount := func() int { return len(snapMemo.Get().links) }
+	mediaCount := func() int { return len(mediaItems()) }
+	fileCount := func() int { return len(fileItems()) }
+	linkCount := func() int { return len(linkItems()) }
 
 	return []core.Node{
 		core.View{
@@ -257,32 +314,33 @@ func (a *App) attachmentsPaneBody(cx *core.Scope, tileHeight func() core.Points)
 			},
 		},
 		tabPanel(attachTabMedia, mediaCount, func(cx *core.Scope) core.Node {
-			return core.View{
-				Style: core.Style{Padding: core.All(uiPt(12)), Gap: uiPt(6)},
-				Children: []core.Node{
-					core.Each(mediaRows, func(r mediaGridRow) string { return r.key }, func(cx *core.Scope, rowAt func() mediaGridRow, _ func() int) core.Node {
-						return a.attachmentImageRow(cx, rowAt, uiPt(6), tileHeight, false, false)
-					}),
-				},
-			}
+			list := attachmentList(mediaItems, attachment.key, func(cx *core.Scope, item func() attachment) core.Node {
+				// The tile grows from a zero flex basis along its row.
+				return core.View{
+					Style:    core.Style{Direction: core.Row},
+					Children: []core.Node{a.attachmentImageTile(cx, item, tileHeight, false, false)},
+				}
+			})
+			list.Style.Padding = core.All(uiPt(12))
+			list.NumColumns = mediaGridColumns
+			list.Gap, list.ColumnGap = uiPt(6), uiPt(6)
+			list.EstimatedSize = core.Untracked(cx, tileHeight)
+			return list
 		}, lucide.Image, locales.AttachNoMediaTitle, locales.AttachNoMediaDesc),
-		tabPanel(attachTabFiles, fileCount, func(cx *core.Scope) core.Node {
-			return core.View{
-				Style: core.Style{Padding: core.All(uiPt(8)), Gap: uiPt(2)},
-				Children: []core.Node{
-					core.Each(fileList, attachment.key, func(cx *core.Scope, itemAt func() attachment, _ func() int) core.Node {
-						return a.attachmentFileRow(cx, itemAt, false, false)
-					}),
-				},
-			}
+		tabPanel(attachTabFiles, fileCount, func(*core.Scope) core.Node {
+			list := attachmentList(fileItems, attachment.key, func(cx *core.Scope, item func() attachment) core.Node {
+				return a.attachmentFileRow(cx, item, false, false)
+			})
+			list.Gap = uiPt(2)
+			list.EstimatedSize = uiPt(galleryFileHeight)
+			return list
 		}, lucide.FileText, locales.AttachNoFilesTitle, locales.AttachNoFilesDesc),
-		tabPanel(attachTabLinks, linkCount, func(cx *core.Scope) core.Node {
-			return core.View{
-				Style: core.Style{Padding: core.All(uiPt(8)), Gap: uiPt(8)},
-				Children: []core.Node{
-					core.Each(linkList, linkAttachment.key, a.attachmentLinkRow),
-				},
-			}
+		tabPanel(attachTabLinks, linkCount, func(*core.Scope) core.Node {
+			list := attachmentList(linkItems, linkAttachment.key, a.attachmentLinkRow)
+			list.TestID = "attachment-links"
+			list.Gap = uiPt(8)
+			list.EstimatedSize = uiPt(linkPreviewThumbSize + 20)
+			return list
 		}, lucide.Link, locales.AttachNoLinksTitle, locales.AttachNoLinksDesc),
 	}
 }
@@ -324,7 +382,6 @@ func (a *App) attachmentPictureTile(cx *core.Scope, itemAt func() attachment, ti
 	return core.Show{
 		When: shown,
 		Else: func(cx *core.Scope) core.Node {
-			// Empty slots keep the last partial row of the attachments pane aligned.
 			return core.View{Style: style, Children: []core.Node{core.Show{
 				When: func() bool { return msgAt() != nil },
 				Then: func(cx *core.Scope) core.Node {
@@ -818,7 +875,7 @@ func (a *App) attachmentPaneJump(parentAt func() *state.Message) func(*core.Scop
 // homeserver-fetched thumbnail, title, description/site name, destination host,
 // and who sent it when. Falls back to the link icon and URL when no preview is
 // available.
-func (a *App) attachmentLinkRow(cx *core.Scope, itemAt func() linkAttachment, _ func() int) core.Node {
+func (a *App) attachmentLinkRow(cx *core.Scope, itemAt func() linkAttachment) core.Node {
 	urlAt := func() string { return itemAt().url }
 	parentAt := func() *state.Message { return itemAt().parent }
 
@@ -879,6 +936,9 @@ func (a *App) attachmentLinkRow(cx *core.Scope, itemAt func() linkAttachment, _ 
 	}
 	meta := func() string {
 		m := parentAt()
+		if m == nil {
+			return ""
+		}
 		sent := locales.AttachLinkMeta(cx, m.SenderName, formatSidebarTimestamp(locales.For(cx), m.Timestamp))
 		if p := previewAt(); p != nil {
 			if host := linkPreviewHost(p); host != "" {
