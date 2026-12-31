@@ -135,6 +135,25 @@ func (a *App) composerRichSuggest(
 	return plugins, core.Group{list, escape}, shown
 }
 
+// Moving the dock with the keyboard changes the trigger's page position
+// without changing the editor's text or its local layout.
+func (h *richEditorHandle) reanchorSuggestions() {
+	suggest := h.suggest.Suggest
+	if !suggest.Open() {
+		return
+	}
+	for _, spec := range composerRichSuggestSpecs {
+		if spec.trigger != suggest.Trigger() {
+			continue
+		}
+		match := richeditor.SuggestionStateOf(h.editorRef.Session().State(), spec.key)
+		if match != nil && match.Active {
+			suggest.SetAnchor(h.PageBounds(match.From))
+		}
+		return
+	}
+}
+
 func richSuggestPlugin(spec richSuggestSpec) *richeditor.Plugin {
 	opts := richeditor.SuggestionOptions{
 		Key:         spec.key,
