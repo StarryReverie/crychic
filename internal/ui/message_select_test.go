@@ -411,6 +411,11 @@ func TestMessageSelectionPressTogglesWhileTimelineScrollsItself(t *testing.T) {
 
 func newSelectionBarTestApp(t *testing.T, scale int, fontScale float32) (*App, *nsgotest.App) {
 	t.Helper()
+	return newMediaSelectionTestApp(t, 320, "m.image", scale, fontScale)
+}
+
+func newMediaSelectionTestApp(t *testing.T, width core.Points, msgType string, scale int, fontScale float32) (*App, *nsgotest.App) {
+	t.Helper()
 	resetUIScale(t)
 	const rid = id.RoomID("!selection:example.org")
 	st := state.NewStore()
@@ -421,7 +426,7 @@ func newSelectionBarTestApp(t *testing.T, scale int, fontScale float32) (*App, *
 		s.Rooms[rid] = &state.Room{ID: rid, Name: "Selection"}
 		s.UpsertMessageLocked(rid, &state.Message{
 			EventID: "$img", RoomID: rid, Sender: s.Account.UserID, SenderName: "Alice",
-			MsgType: "m.image", Body: "photo.png", MediaMXC: "mxc://example.org/photo",
+			MsgType: msgType, Body: "media", MediaMXC: "mxc://example.org/media", MediaWidth: 120, MediaHeight: 160,
 		})
 		s.UpsertMessageLocked(rid, &state.Message{
 			EventID: "$text", RoomID: rid, Sender: s.Account.UserID, SenderName: "Alice",
@@ -432,11 +437,62 @@ func newSelectionBarTestApp(t *testing.T, scale int, fontScale float32) (*App, *
 	prefs.InterfaceScale = scale
 	a := NewApp(config.Dirs{}, config.NewPrefsStore(nil, prefs), st)
 	a.SetInitialRoom(rid)
-	app := nsgotest.Start(t, a.Root, nsgotest.Size(320, 780), nsgotest.Environment(core.Environment{Locale: "en-US", FontScale: fontScale}))
+	app := nsgotest.Start(t, a.Root, nsgotest.Size(width, 780), nsgotest.Environment(core.Environment{Locale: "en-US", FontScale: fontScale}))
 	app.Advance(0)
 	a.activePane.Set(paneChat)
 	app.Settle()
 	return a, app
+}
+
+func TestMessageSelectionDragBackToMedia(t *testing.T) {
+	for _, msgType := range []string{"m.image", "m.video"} {
+		for _, width := range []core.Points{320, 1080} {
+			t.Run(fmt.Sprintf("%s/%v", msgType, width), func(t *testing.T) {
+				a, app := newMediaSelectionTestApp(t, width, msgType, 100, 1)
+				const row = "id:message-row >> nth=0"
+				size := app.Find(row).Bounds().Size
+				blank := core.Point{X: size.Width - 40, Y: size.Height / 2}
+				// nsgo reports mouse buttons and presses separately.
+				pressBlank := func() func() {
+					app.MouseDownAt(row, blank, core.MouseButtonLeft)
+					press := app.TouchWith(row, blank, core.PointerState{Pointer: core.PointerMouse})
+					return func() {
+						app.MouseUpAt(row, blank, core.MouseButtonLeft)
+						press.Lift()
+					}
+				}
+				release := pressBlank()
+
+				// Headless Hover omits the held button on enter and leave.
+				rid := a.selectedRoom.Get()
+				move := core.MouseEvent{PressedButton: core.MouseButtonLeft}
+				a.handleMessageRowMouseLeave(rid, "$img", move)
+				a.handleMessageRowMouseEnter(nil, rid, "$text", move)
+				app.Advance(0)
+				if a.selectedMessageCount() != 2 {
+					t.Fatalf("drag to adjacent row: %v", a.selection.messagesUntracked())
+				}
+				a.handleMessageRowMouseLeave(rid, "$text", move)
+				a.handleMessageRowMouseEnter(nil, rid, "$img", move)
+				app.Advance(0)
+				if a.selectedMessageCount() != 1 || !a.isMessageSelected("$img") {
+					t.Fatalf("drag back to media: %v", a.selection.messagesUntracked())
+				}
+				release()
+				app.Settle()
+				if a.selectedMessageCount() != 1 || !a.isMessageSelected("$img") || a.selection.dragging() {
+					t.Fatalf("release over media: %v, dragging=%v", a.selection.messagesUntracked(), a.selection.dragging())
+				}
+				app.Find("id:message-selection-header >> text:1 selected")
+				release = pressBlank()
+				release()
+				app.Settle()
+				if a.hasSelectedMessages() {
+					t.Fatal("a new click should deselect the media row")
+				}
+			})
+		}
+	}
 }
 
 func TestSelectionActionsFitChatPane(t *testing.T) {

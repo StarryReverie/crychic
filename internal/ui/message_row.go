@@ -328,12 +328,14 @@ func (a *App) interactiveMessageRow(cx *core.Scope, row *messageRowContent) core
 	)
 
 	// Per-press interaction flags for rowView:
-	//   selDragged:       mouse OnPressDown already toggled & started drag-paint.
+	//   toggleOnPress:    the press began in selection mode and did not paint on down.
+	//                     A drag that enters selection and returns to this row can
+	//                     also deliver OnPress when the mouse is released.
 	//   textClickArmed:   mouse-down landed on a selected row and was NOT handled by
 	//                     OnPressDown (i.e. selectPress took it on selectable text),
 	//                     so a stationary MouseUp toggles deselection cleanly once.
 	var (
-		selDragged     bool
+		toggleOnPress  bool
 		textClickArmed bool
 		textClickStart core.Point
 	)
@@ -419,11 +421,11 @@ func (a *App) interactiveMessageRow(cx *core.Scope, row *messageRowContent) core
 			}
 		},
 		OnPressDown: func(e core.PressEvent) {
-			selDragged = false
+			toggleOnPress = a.hasSelectedMessagesUntracked()
 			textClickArmed = false
-			if a.hasSelectedMessagesUntracked() && e.Pointer != core.PointerTouch && !isMobilePlatform(cx) {
+			if toggleOnPress && e.Pointer != core.PointerTouch && !isMobilePlatform(cx) {
 				if m := msgAt(); m != nil && m.EventID != "" {
-					selDragged = a.beginSelectionDrag(m.RoomID, m.EventID)
+					toggleOnPress = !a.beginSelectionDrag(m.RoomID, m.EventID)
 				}
 			}
 		},
@@ -433,12 +435,12 @@ func (a *App) interactiveMessageRow(cx *core.Scope, row *messageRowContent) core
 				return
 			}
 			if a.hasSelectedMessagesUntracked() {
-				if !selDragged {
+				if toggleOnPress {
 					if m := msgAt(); m != nil && m.EventID != "" {
 						a.toggleMessageSelection(m.EventID)
 					}
 				}
-				selDragged = false
+				toggleOnPress = false
 				return
 			}
 			if e.Pointer == core.PointerTouch || isMobilePlatform(cx) {
