@@ -302,6 +302,25 @@ func (v *chatView) withMarkerDivider(model *chatTimelineModel, resolved id.Event
 	return v.buildModel(model.Source)
 }
 
+// core.List releases a scroll target once the viewport has been measured.
+// A preview above the restored divider can still grow after that first pass.
+func (v *chatView) onPreviewShown(msg *state.Message) {
+	if msg == nil {
+		return
+	}
+	v.mu.Lock()
+	if v.mode != chatModeUnreadDivider || !v.hasPlatformScroll || v.motion != 0 || v.roomID != msg.RoomID || v.model == nil {
+		v.mu.Unlock()
+		return
+	}
+	divider := v.model.UnreadDividerRow
+	row := v.model.IndexByEventID(msg.EventID)
+	v.mu.Unlock()
+	if row >= 0 && row < divider {
+		v.ref.ScrollToIndexAt(divider, 1, 0, false)
+	}
+}
+
 func dividerPinTarget(model *chatTimelineModel, resolved id.EventID) *chatPinTarget {
 	idx := model.UnreadDividerRow
 	if idx < 0 {

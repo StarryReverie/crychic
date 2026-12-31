@@ -768,9 +768,57 @@ func TestChatViewEndToEndStatusGroupAnchorPersistsRealEventIDAcrossRoomSwitch(t 
 	}
 }
 
-// TestChatViewPinHoldsTargetWhenRowsGrowAfterMeasuring covers rows that grow
-// after the viewport is measured, like a link preview that loads late: the
-// pinned row stays where the restore put it until the user scrolls.
+func TestChatUnreadDividerStaysPutWhenPreviewArrives(t *testing.T) {
+	const rid = id.RoomID("!unread:example.org")
+	a, st, app := newMobileBackTestApp(t, mobileTestEnv(), func(s *state.Store) {
+		s.Account.UserID = "@alice:example.org"
+		s.Rooms[rid] = &state.Room{ID: rid, Name: "Lobby"}
+		msgs := openTestMessages(rid, 90)
+		msgs[57].Body = "https://example.org/another"
+		msgs[58].Body = "https://example.org/post"
+		msgs[59].Body = "Last read"
+		s.Timelines[rid] = msgs
+		s.ReadPositions[rid] = state.ReadPosition{EventID: msgs[59].EventID, Timestamp: msgs[59].Timestamp}
+	})
+	a.selectRoom(rid)
+	app.Advance(motionNav)
+	before := app.Find("text:Last read").WindowFrame().Origin.Y
+	addPreview := func(index int) {
+		t.Helper()
+		st.WithLock(func(s *state.Store) {
+			msg := s.Timelines[rid][index]
+			msg.LinkPreview = &state.LinkPreview{URL: msg.Body, Title: "Preview"}
+			s.TimelineRev[rid]++
+		})
+		a.NotifyStateChanged()
+		app.Advance(0)
+	}
+	addPreview(58)
+	if !app.Exists("id:link-preview") {
+		t.Fatal("missing preview")
+	}
+	if y := app.Find("text:Last read").WindowFrame().Origin.Y; math.Abs(float64(y-before)) > 1 {
+		t.Errorf("last read moved: %v -> %v", before, y)
+	}
+	offset, _, _ := a.chatView.Metrics()
+	if offset <= 100 {
+		t.Fatalf("not enough history above the divider: offset=%v", offset)
+	}
+	app.ScrollTo("id:chat-timeline-scroll", core.Point{Y: offset - 100})
+	app.Advance(0)
+	_, anchor, off, ok := a.chatView.TopPosition()
+	if !ok || anchor == "" {
+		t.Fatal("missing reading anchor")
+	}
+	addPreview(57)
+	if len(app.Query("id:link-preview")) != 2 {
+		t.Fatal("missing second preview")
+	}
+	if _, got, y, ok := a.chatView.TopPosition(); !ok || got != anchor || math.Abs(float64(y-off)) > 1 {
+		t.Fatalf("reading anchor moved: %s/%v -> %s/%v", anchor, off, got, y)
+	}
+}
+
 func TestChatViewDragEndIntoMomentumStaysHeld(t *testing.T) {
 	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	rid := id.RoomID("!fling:example.org")

@@ -212,7 +212,8 @@ func (a *App) trackURLPreview(cx *core.Scope, key func() (urlPreviewKey, bool)) 
 // card opens, which a preview cannot fake. It also reports reactively whether
 // a preview card is currently shown so trailing message metadata stays clear
 // of it.
-func (a *App) linkPreviewCard(cx *core.Scope, msgAt func() *state.Message) (core.Node, func() bool) {
+func (a *App) linkPreviewCard(cx *core.Scope, row *messageRowContent) (core.Node, func() bool) {
+	msgAt := row.message
 	fetched := a.trackURLPreview(cx, func() (urlPreviewKey, bool) { return a.urlPreviewKey(msgAt()) })
 	// Recycled rows can use a cache hit on their first frame. Once a row is
 	// visible, neither a completed fetch nor a cache refresh may resize it
@@ -241,6 +242,9 @@ func (a *App) linkPreviewCard(cx *core.Scope, msgAt func() *state.Message) (core
 	node := core.Show{
 		When: visible,
 		Then: func(cx *core.Scope) core.Node {
+			if !row.inThread && a.chatView != nil {
+				a.chatView.onPreviewShown(core.Untracked(cx, msgAt))
+			}
 			target := func() string {
 				if p := previewAt(); p != nil {
 					return p.URL

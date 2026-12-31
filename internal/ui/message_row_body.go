@@ -425,7 +425,7 @@ func (a *App) messageText(cx *core.Scope, row *messageRowContent, metaMode func(
 func (a *App) messageLinkPreview(cx *core.Scope, row *messageRowContent) (core.Node, func() bool) {
 	msgAt := row.message
 	if !row.displayOnly {
-		return a.linkPreviewCard(cx, msgAt)
+		return a.linkPreviewCard(cx, row)
 	}
 	previewAt := func() *state.LinkPreview { return linkPreviewOf(msgAt()) }
 	visible := func() bool { return previewAt() != nil && !hidesLinkPreview(msgAt()) }

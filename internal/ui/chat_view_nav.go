@@ -241,6 +241,8 @@ func (v *chatView) setPinLocked(pin *chatPinTarget) {
 	v.mode = chatModeFreeScroll
 	if pin.followOnSettle && v.focusedSession == 0 {
 		v.mode = chatModeFollowBottom
+	} else if !pin.end && pin.viewPos == 1 && v.model != nil && pin.rowIndex == v.model.UnreadDividerRow {
+		v.mode = chatModeUnreadDivider
 	}
 }
 
@@ -309,10 +311,10 @@ func (v *chatView) executeScroll(cmd chatScrollCommand) bool {
 		if cmd.pages != 0 || v.contentH > 0 {
 			target = min(maxY, target)
 		}
-		if cmd.pages <= 0 {
-			v.mode = chatModeFreeScroll
-		} else if maxY-target <= chatAtBottomThreshold && v.focusedSession == 0 {
+		if cmd.pages > 0 && maxY-target <= chatAtBottomThreshold && v.focusedSession == 0 {
 			v.mode = chatModeFollowBottom
+		} else {
+			v.mode = chatModeFreeScroll
 		}
 		if cmd.nudge != 0 {
 			v.scrollY = target

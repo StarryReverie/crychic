@@ -52,6 +52,7 @@ type chatScrollMode uint8
 const (
 	chatModeFreeScroll chatScrollMode = iota
 	chatModeFollowBottom
+	chatModeUnreadDivider
 )
 
 // chatMotionMask tracks active user scroll motion (drag and/or momentum).
@@ -727,10 +728,11 @@ func (v *chatView) ApplyModel(cx *core.Scope, model *chatTimelineModel) {
 	}
 	if session != 0 {
 		switched := v.focusedSession != session
-		v.focusedSession, v.mode = session, chatModeFreeScroll
+		v.focusedSession = session
 		v.restored, v.pendingRestore = true, false
 		var focus chatFocusTarget
 		if switched {
+			v.mode = chatModeFreeScroll
 			focus, v.pendingFocus = v.pendingFocus, chatFocusTarget{}
 		}
 		v.mu.Unlock()
@@ -1046,6 +1048,9 @@ func (v *chatView) setMotion(kind chatMotionMask, active bool) {
 	}
 	switch {
 	case active:
+		if v.mode == chatModeUnreadDivider {
+			v.mode = chatModeFreeScroll
+		}
 		v.motion |= kind
 	case kind == 0:
 		v.motion = 0
