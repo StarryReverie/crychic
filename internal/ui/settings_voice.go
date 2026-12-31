@@ -33,9 +33,14 @@ func (s *settingsState) voicePage(cx *core.Scope) core.Node {
 		if n, ok := optionName(opts, id); ok {
 			return n
 		}
-		return id
+		return locales.CommonUnavailable(cx)
 	}
-	inputs := func(cx *core.Scope) []deviceOption { return inputOptions(cx, microphone.Devices()) }
+	inputs := core.NewSignalFunc(cx, []microphone.Device(nil), slices.Equal[[]microphone.Device])
+	if !isMobilePlatform(cx) {
+		refresh := func() { inputs.Set(microphone.Devices()) }
+		cx.Cleanup(microphone.WatchDevices(func() { cx.Post(refresh) }))
+		refresh()
+	}
 	outputs := func(cx *core.Scope) []deviceOption { return outputOptions(cx, audio.OutputDevices(cx)) }
 	// deviceRow reads the device list in its own scope, so a device change
 	// rebuilds only this row and not the page with the running mic test.
@@ -74,7 +79,8 @@ func (s *settingsState) voicePage(cx *core.Scope) core.Node {
 		Style: core.Style{Padding: core.Edges{Left: uiPt(20), Top: uiPt(4), Right: uiPt(20), Bottom: uiPt(20)}, Gap: uiPt(18)},
 		Children: []core.Node{
 			a.adwPreferencesGroupFunc(cx, func() string { return locales.SettingsVoiceDevices(cx) }, nil,
-				choosableRow(func() string { return locales.CallMicrophone(cx) }, "voice-input", inputs,
+				choosableRow(func() string { return locales.CallMicrophone(cx) }, "voice-input",
+					func(cx *core.Scope) []deviceOption { return inputOptions(cx, inputs.Get()) },
 					func() string { return prefs().InputDevice }, func(id string) {
 						update(func(p *config.CallPrefs) { p.InputDevice = id })
 					}),

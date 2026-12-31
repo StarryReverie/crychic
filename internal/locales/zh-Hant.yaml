@@ -2921,6 +2921,7 @@ callDevices: 音訊裝置
 callMicrophone: 麥克風
 callSpeaker: 揚聲器
 callSystemDefault: 系統預設
+callAudioDeviceFallback: 所選的音訊裝置無法使用，已改用系統預設裝置。
 callAudio: 音訊
 callEarpiece: 聽筒
 callWiredHeadphones: 有線耳機

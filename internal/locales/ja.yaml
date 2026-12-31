@@ -2919,6 +2919,7 @@ callDevices: 音声デバイス
 callMicrophone: マイク
 callSpeaker: スピーカー
 callSystemDefault: システムのデフォルト
+callAudioDeviceFallback: 選択した音声デバイスを利用できないため、システムのデフォルトに切り替えました
 callAudio: オーディオ
 callEarpiece: 受話口
 callWiredHeadphones: 有線イヤホン

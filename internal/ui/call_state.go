@@ -190,6 +190,7 @@ func (a *App) audioPrefs() rtc.AudioPrefs {
 		DisableNoiseSuppression: p.NoNoiseSuppression,
 		DisableAutoGainControl:  p.NoAutoGain,
 		PushToTalk:              a.pushToTalk(a.chatRootScope()),
+		OnDeviceFallback:        func() { a.showToast(locales.CallAudioDeviceFallback(a.rootCx)) },
 	}
 }
 
@@ -647,7 +648,7 @@ func (a *App) syncRinger(cx *core.Scope, ring bool) {
 		out, err := audio.NewOutput(cx, audio.OutputConfig{
 			SampleRate: rtc.RingtoneRate,
 			Channels:   1,
-			Device:     a.audioPrefs().OutputDevice,
+			Device:     a.audioPrefs().PlaybackDevice(cx),
 			Render:     tone.Render,
 		})
 		if err != nil {

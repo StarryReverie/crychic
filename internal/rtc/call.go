@@ -17,6 +17,7 @@ import (
 	"github.com/nsgo-dev/nsgo/audio"
 	"github.com/nsgo-dev/nsgo/audio/voice"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/microphone"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
@@ -70,6 +71,7 @@ type AudioPrefs struct {
 	DisableAutoGainControl  bool
 	PushToTalk              bool
 	Route                   calls.CallRoute
+	OnDeviceFallback        func()
 }
 
 var opusCapability = webrtc.RTPCodecCapability{
@@ -300,11 +302,7 @@ func (c *Controller) SetDevices(cx *core.Scope, prefs AudioPrefs) error {
 	if k == nil {
 		return nil
 	}
-	if err := k.openAudio(cx, prefs); err != nil {
-		return err
-	}
-	c.update(func(st *state.ActiveCall) { st.InputDevice, st.OutputDevice = prefs.InputDevice, prefs.OutputDevice })
-	return nil
+	return k.openAudio(cx, prefs)
 }
 
 // SetOutputRoute picks where the call plays on a phone, as long as it runs;
@@ -500,8 +498,55 @@ func (k *call) connectAndAnnounce(ownKey0 []byte) (announceDur, connectDur time.
 	return announceDur, connectDur, errors.Join(connectErr, announceErr)
 }
 
+// OpenVoiceSession opens call or microphone-test audio and records the devices
+// actually used in cfg. A disconnected WASAPI endpoint can still be looked up,
+// then fail activation with ErrUnavailable instead of ErrNoDevice.
+func OpenVoiceSession(cx *core.Scope, cfg *voice.Config) (*voice.Session, error) {
+	windows := cx.Env().OS() == core.OSWindows
+	if windows {
+		useAvailableDevices(cx, cfg)
+	}
+	sess, err := voice.Open(cx, *cfg)
+	if err == nil || cfg.InputDevice == "" && cfg.OutputDevice == "" {
+		return sess, err
+	}
+	if !errors.Is(err, voice.ErrNoDevice) && !(windows && errors.Is(err, voice.ErrUnavailable)) {
+		return sess, err
+	}
+	// A device may disappear between enumeration and Open. If the list
+	// still shows both, the duplex backend cannot tell us which side failed.
+	input, output := cfg.InputDevice, cfg.OutputDevice
+	useAvailableDevices(cx, cfg)
+	if input == cfg.InputDevice && output == cfg.OutputDevice {
+		cfg.InputDevice, cfg.OutputDevice = "", ""
+	}
+	return voice.Open(cx, *cfg)
+}
+
+func useAvailableDevices(cx *core.Scope, cfg *voice.Config) {
+	if cfg.InputDevice != "" && !slices.ContainsFunc(microphone.Devices(), func(d microphone.Device) bool { return d.ID == cfg.InputDevice }) {
+		cfg.InputDevice = ""
+	}
+	cfg.OutputDevice = availableOutput(cx, cfg.OutputDevice)
+}
+
+func availableOutput(cx *core.Scope, id string) string {
+	if id != "" && !slices.ContainsFunc(audio.OutputDevices(cx), func(d audio.OutputDevice) bool { return d.ID == id }) {
+		return ""
+	}
+	return id
+}
+
+// PlaybackDevice picks an output for a ringtone or the microphone test.
+func (p AudioPrefs) PlaybackDevice(cx *core.Scope) string {
+	if cx.Env().OS() == core.OSWindows {
+		return availableOutput(cx, p.OutputDevice)
+	}
+	return p.OutputDevice
+}
+
 // openVoice opens the session on cx's goroutine, which registers cleanup and may ask for mic permission.
-func openVoice(ctx context.Context, cx *core.Scope, cfg voice.Config) (*voice.Session, error) {
+func openVoice(ctx context.Context, cx *core.Scope, cfg *voice.Config) (*voice.Session, error) {
 	if cx == nil || cx.Disposed() {
 		return nil, voice.ErrClosed
 	}
@@ -519,7 +564,7 @@ func openVoice(ctx context.Context, cx *core.Scope, cfg voice.Config) (*voice.Se
 			done <- result{nil, context.Canceled}
 			return
 		}
-		sess, err := voice.Open(cx, cfg)
+		sess, err := OpenVoiceSession(cx, cfg)
 		done <- result{sess, err}
 	})
 	// Scope.Post silently drops the callback if cx is disposed before it runs.
@@ -561,12 +606,30 @@ func openVoice(ctx context.Context, cx *core.Scope, cfg voice.Config) (*voice.Se
 func (k *call) openAudio(cx *core.Scope, prefs AudioPrefs) error {
 	k.audioMu.Lock()
 	defer k.audioMu.Unlock()
+	return k.openAudioLocked(cx, prefs)
+}
+
+// Starting an interrupted WASAPI stream reuses its original endpoint IDs.
+// Reopen with fresh devices unless a newer session has already replaced it.
+func (k *call) reopenInterruptedVoice(interrupted *voice.Session) {
+	k.audioMu.Lock()
+	defer k.audioMu.Unlock()
+	if k.voice != interrupted || k.ctx.Err() != nil {
+		return
+	}
+	if err := k.openAudioLocked(k.cx, k.audioPrefs); err != nil {
+		k.log().Warn().Err(err).Msg("Failed to reopen interrupted call audio")
+	}
+}
+
+func (k *call) openAudioLocked(cx *core.Scope, prefs AudioPrefs) error {
 	if k.voice != nil {
 		k.voice.Close()
 		k.voice = nil
 	}
 	var eng *engine
-	sess, err := openVoice(k.ctx, cx, voice.Config{
+	var sess *voice.Session
+	cfg := voice.Config{
 		SampleRate:              opus.SampleRate,
 		Channels:                opus.Channels,
 		FrameDuration:           frameDuration,
@@ -591,11 +654,15 @@ func (k *call) openAudio(cx *core.Scope, prefs AudioPrefs) error {
 			k.log().Warn().Err(err).Msg("Call audio interrupted")
 			if runtime.GOOS == "ios" {
 				go k.resumeVoice()
+			} else if cx.Env().OS() == core.OSWindows && (prefs.InputDevice != "" || prefs.OutputDevice != "") {
+				go k.reopenInterruptedVoice(sess)
 			} else {
 				_ = k.startVoice()
 			}
 		},
-	})
+	}
+	var err error
+	sess, err = openVoice(k.ctx, cx, &cfg)
 	if err != nil {
 		return err
 	}
@@ -616,15 +683,21 @@ func (k *call) openAudio(cx *core.Scope, prefs AudioPrefs) error {
 	k.eng = next
 	k.voice = sess
 	k.cx = cx
+	fallback := prefs.InputDevice != cfg.InputDevice || prefs.OutputDevice != cfg.OutputDevice
+	prefs.InputDevice, prefs.OutputDevice = cfg.InputDevice, cfg.OutputDevice
 	k.audioPrefs = prefs
 	sess.SetMuted(k.muted)
 	if err := sess.Start(); err != nil {
 		return err
 	}
 	k.ctl.update(func(st *state.ActiveCall) {
+		st.InputDevice, st.OutputDevice = cfg.InputDevice, cfg.OutputDevice
 		st.EchoCancellation = f.Processing.EchoCancellation
 		st.NoiseSuppression = f.Processing.NoiseSuppression
 	})
+	if fallback && prefs.OnDeviceFallback != nil {
+		cx.Post(prefs.OnDeviceFallback)
+	}
 	return nil
 }
 

@@ -5,6 +5,7 @@ package ui
 
 import (
 	"testing"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
@@ -12,6 +13,39 @@ import (
 	"crychic/internal/config"
 	"crychic/internal/locales"
 )
+
+func TestVoiceSettingsDisconnectedDevices(t *testing.T) {
+	prefs := config.DefaultPreferences()
+	prefs.Calls.InputDevice = "{0.0.1}.{alice}"
+	prefs.Calls.OutputDevice = "{0.0.0}.{alice}"
+	mic := &nsgotest.Microphone{Devices: []nsgotest.MicrophoneDevice{{ID: prefs.Calls.InputDevice, Name: "Headset mic"}}}
+	a := NewApp(config.Dirs{}, config.NewPrefsStore(nil, prefs), loggedInStoreForI18nTest())
+	app := nsgotest.Start(t, a.Root, nsgotest.Size(1024, 720), nsgotest.Environment(core.Environment{Locale: "en-US", OS: core.OSWindows}), nsgotest.MicrophoneInput(mic))
+	app.SetAudioOutputDevices([]core.AudioOutputDevice{{ID: prefs.Calls.OutputDevice, Name: "Headphones"}})
+	a.openSettingsTab("voice")
+	app.Settle()
+	if !app.Exists("text:Headset mic") || !app.Exists("text:Headphones") {
+		t.Fatal("connected headset names missing")
+	}
+	app.SetAudioOutputDevices(nil)
+	app.Settle()
+	if !app.Exists("id:voice-output >> text:Unavailable") || app.Exists("text:"+prefs.Calls.OutputDevice) {
+		t.Error("disconnected speaker should show Unavailable instead of its endpoint ID")
+	}
+	mic.SetDevices(nil)
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:voice-input >> text:Unavailable") })
+	if got := a.audioPrefs(); got.InputDevice != prefs.Calls.InputDevice || got.OutputDevice != prefs.Calls.OutputDevice {
+		t.Fatal("disconnect changed the saved choices")
+	}
+	app.SetVoiceDevices(nil, nil)
+	app.Press("role:button >> text:Test microphone")
+	app.Settle()
+	if !app.VoiceActive() || a.toastText.GetUntracked() != locales.CallAudioDeviceFallback(a.rootCx) {
+		t.Fatal("microphone test did not switch to the defaults with a notice")
+	}
+	mic.SetDevices([]nsgotest.MicrophoneDevice{{ID: prefs.Calls.InputDevice, Name: "Headset mic"}})
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("text:Headset mic") })
+}
 
 func TestDeviceRowsNeedAChoice(t *testing.T) {
 	prefs := config.DefaultPreferences()

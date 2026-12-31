@@ -109,7 +109,7 @@ func routeOptions(cx *core.Scope, outputs []audio.OutputDevice) []routeOption {
 }
 
 func inputName(cx *core.Scope, d microphone.Device) string {
-	if d.Name != "" {
+	if d.Name != "" && (d.Name != d.ID || cx.Env().OS() != core.OSWindows) {
 		return d.Name
 	}
 	switch d.Kind {
@@ -126,7 +126,7 @@ func inputName(cx *core.Scope, d microphone.Device) string {
 }
 
 func outputName(cx *core.Scope, d audio.OutputDevice) string {
-	if d.Name != "" {
+	if d.Name != "" && (d.Name != d.ID || cx.Env().OS() != core.OSWindows) {
 		return d.Name
 	}
 	switch d.Kind {
@@ -282,12 +282,12 @@ func (a *App) callAudioItems(cx *core.Scope, inputs func() []microphone.Device, 
 	items := []core.Node{
 		a.adwContextMenuHeading(func() string { return locales.CallMicrophone(cx) }),
 		a.adwContextMenuRadioItemFunc(nil, func() string { return locales.CallSystemDefault(cx) },
-			func() bool { return a.callPrefs.Get().InputDevice == "" },
+			func() bool { return a.activeCall.Get().InputDevice == "" },
 			func() { a.applyCallDevices(cx, func(p *config.CallPrefs) { p.InputDevice = "" }) }),
 		core.Each(func() []deviceOption { return inputOptions(cx, inputs()) }, func(o deviceOption) string { return o.ID },
 			func(cx *core.Scope, item func() deviceOption, _ func() int) core.Node {
 				return a.adwContextMenuRadioItemFunc(nil, func() string { return item().Name },
-					func() bool { return a.callPrefs.Get().InputDevice == item().ID },
+					func() bool { return a.activeCall.Get().InputDevice == item().ID },
 					func() {
 						devID := item().ID
 						a.applyCallDevices(cx, func(p *config.CallPrefs) { p.InputDevice = devID })
@@ -301,12 +301,12 @@ func (a *App) callAudioItems(cx *core.Scope, inputs func() []microphone.Device, 
 		a.adwContextMenuSeparator(),
 		a.adwContextMenuHeading(func() string { return locales.CallSpeaker(cx) }),
 		a.adwContextMenuRadioItemFunc(nil, func() string { return locales.CallSystemDefault(cx) },
-			func() bool { return a.callPrefs.Get().OutputDevice == "" },
+			func() bool { return a.activeCall.Get().OutputDevice == "" },
 			func() { a.applyCallDevices(cx, func(p *config.CallPrefs) { p.OutputDevice = "" }) }),
 		core.Each(func() []deviceOption { return outputOptions(cx, audio.OutputDevices(cx)) }, func(o deviceOption) string { return o.ID },
 			func(cx *core.Scope, item func() deviceOption, _ func() int) core.Node {
 				return a.adwContextMenuRadioItemFunc(nil, func() string { return item().Name },
-					func() bool { return a.callPrefs.Get().OutputDevice == item().ID },
+					func() bool { return a.activeCall.Get().OutputDevice == item().ID },
 					func() {
 						devID := item().ID
 						a.applyCallDevices(cx, func(p *config.CallPrefs) { p.OutputDevice = devID })

@@ -6,6 +6,7 @@ package rtc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -21,8 +22,104 @@ import (
 	"crychic/internal/state"
 )
 
+func TestCallDisconnectedDevices(t *testing.T) {
+	var scope *core.Scope
+	mic := &nsgotest.Microphone{Devices: []nsgotest.MicrophoneDevice{{ID: "mic", Name: "Mic"}}}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.View{}
+	}, nsgotest.Environment(core.Environment{OS: core.OSWindows}), nsgotest.MicrophoneInput(mic))
+	app.SetAudioOutputDevices([]core.AudioOutputDevice{{ID: "speaker", Name: "Speaker"}})
+	app.SetVoiceDevices([]string{"mic"}, []string{"speaker"})
+	ctl := NewController(zerolog.Nop())
+	k := &call{ctl: ctl, ctx: t.Context(), out: make(chan []byte, sendQueue)}
+	ctl.call = k
+	defer func() {
+		k.audioMu.Lock()
+		defer k.audioMu.Unlock()
+		if k.voice != nil {
+			k.voice.Close()
+		}
+		if k.eng != nil {
+			_ = k.eng.enc.Close()
+		}
+	}()
+	fallbacks := 0
+	for _, tc := range []struct{ in, out, wantIn, wantOut string }{
+		{"gone", "speaker", "", "speaker"},
+		{"mic", "gone", "mic", ""},
+		{"gone", "gone", "", ""},
+		{"mic", "speaker", "mic", "speaker"},
+	} {
+		wantFallbacks := fallbacks
+		if tc.in != tc.wantIn || tc.out != tc.wantOut {
+			wantFallbacks++
+		}
+		prefs := AudioPrefs{InputDevice: tc.in, OutputDevice: tc.out, OnDeviceFallback: func() { fallbacks++ }}
+		done := make(chan error, 1)
+		go func() { done <- ctl.SetDevices(scope, prefs) }()
+		app.WaitUntil(2*time.Second, func() bool { return len(done) > 0 })
+		if err := <-done; err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		app.Settle()
+		if fallbacks != wantFallbacks {
+			t.Errorf("%+v: fallback notifications = %d, want %d", tc, fallbacks, wantFallbacks)
+		}
+		cfg, ok := app.VoiceConfig()
+		st := ctl.State()
+		stats, _, _ := k.audioSnapshot()
+		if !ok || !app.VoiceActive() ||
+			cfg.InputDevice != tc.wantIn || cfg.OutputDevice != tc.wantOut ||
+			st.InputDevice != tc.wantIn || st.OutputDevice != tc.wantOut ||
+			stats.InputDevice != tc.wantIn || stats.OutputDevice != tc.wantOut {
+			t.Errorf("%+v: actual devices %q/%q, state %q/%q, stats %q/%q", tc, cfg.InputDevice, cfg.OutputDevice, st.InputDevice, st.OutputDevice, stats.InputDevice, stats.OutputDevice)
+		}
+	}
+	beforeUnplug := fallbacks
+	app.SetAudioOutputDevices(nil)
+	app.SetVoiceDevices([]string{"mic"}, nil)
+	app.InterruptVoice(voice.ErrInterrupted)
+	app.WaitUntil(2*time.Second, func() bool { return app.VoiceActive() && fallbacks == beforeUnplug+1 })
+	if cfg, _ := app.VoiceConfig(); cfg.InputDevice != "mic" || cfg.OutputDevice != "" {
+		t.Errorf("after unplugging speaker: devices = %q/%q", cfg.InputDevice, cfg.OutputDevice)
+	}
+}
+
+func TestOpenVoiceSessionStaleEnumeration(t *testing.T) {
+	var scope *core.Scope
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.View{}
+	}, nsgotest.Environment(core.Environment{OS: core.OSWindows}))
+	app.SetAudioOutputDevices([]core.AudioOutputDevice{{ID: "stale", Name: "Headphones"}})
+	app.SetVoiceDevices(nil, nil)
+	cfg := voice.Config{OutputDevice: "stale", DisableNoiseSuppression: true}
+	sess, err := OpenVoiceSession(scope, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Close()
+	if actual, ok := app.VoiceConfig(); !ok || actual.OutputDevice != "" || !actual.DisableNoiseSuppression {
+		t.Error("device rejected at Open was not replaced while keeping processing settings")
+	}
+	invalidated := fmt.Errorf("%w: IMMDevice::Activate(IAudioClient) (HRESULT 0x88890004)", voice.ErrUnavailable)
+	app.SetVoiceOpenError(invalidated)
+	cfg.OutputDevice = "stale"
+	if _, err := OpenVoiceSession(scope, &cfg); !errors.Is(err, invalidated) || cfg.OutputDevice != "" {
+		t.Fatalf("expected the default device failure, got %v with device %q", err, cfg.OutputDevice)
+	}
+	for _, failure := range []error{voice.ErrDenied, voice.ErrBusy} {
+		app.SetVoiceOpenError(failure)
+		cfg.OutputDevice = "stale"
+		if _, err := OpenVoiceSession(scope, &cfg); !errors.Is(err, failure) || cfg.OutputDevice != "stale" {
+			t.Errorf("%v: got error %v and device %q", failure, err, cfg.OutputDevice)
+		}
+	}
+}
+
 func TestOpenVoiceDoesNotDeadlock(t *testing.T) {
-	if _, err := openVoice(t.Context(), nil, voice.Config{}); !errors.Is(err, voice.ErrClosed) {
+	if _, err := openVoice(t.Context(), nil, &voice.Config{}); !errors.Is(err, voice.ErrClosed) {
 		t.Fatalf("nil scope: got %v, want %v", err, voice.ErrClosed)
 	}
 
@@ -45,7 +142,7 @@ func TestOpenVoiceDoesNotDeadlock(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := openVoice(ctx, childCx, voice.Config{}); !errors.Is(err, context.Canceled) {
+	if _, err := openVoice(ctx, childCx, &voice.Config{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled ctx: got %v, want %v", err, context.Canceled)
 	}
 
@@ -57,7 +154,7 @@ func TestOpenVoiceDoesNotDeadlock(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := openVoice(t.Context(), childCx, voice.Config{})
+		_, err := openVoice(t.Context(), childCx, &voice.Config{})
 		done <- err
 	}()
 	select {

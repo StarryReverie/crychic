@@ -3244,6 +3244,7 @@ callDevices: Audio devices
 callMicrophone: Microphone
 callSpeaker: Speaker
 callSystemDefault: System default
+callAudioDeviceFallback: Selected audio device unavailable, using the system default
 callAudio: Audio
 callEarpiece: Earpiece
 callWiredHeadphones: Wired headphones

@@ -2921,6 +2921,7 @@ callDevices: 音频设备
 callMicrophone: 麦克风
 callSpeaker: 扬声器
 callSystemDefault: 系统默认
+callAudioDeviceFallback: 所选音频设备不可用，已改用系统默认设备。
 callAudio: 音频
 callEarpiece: 听筒
 callWiredHeadphones: 有线耳机

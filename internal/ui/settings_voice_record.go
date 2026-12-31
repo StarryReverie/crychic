@@ -16,6 +16,7 @@ import (
 
 	"crychic/internal/locales"
 	"crychic/internal/mediacodec/pcm"
+	"crychic/internal/rtc"
 
 	"crychic/internal/theme"
 )
@@ -100,7 +101,7 @@ func (s *settingsState) micRecordingTestRow(cx *core.Scope) core.Node {
 		p := a.audioPrefs()
 		var peak atomic.Uint32
 		var frames atomic.Int64
-		ss, err := voice.Open(cx, voice.Config{
+		cfg := voice.Config{
 			InputDevice:             p.InputDevice,
 			OutputDevice:            p.OutputDevice,
 			DisableEchoCancellation: p.DisableEchoCancellation,
@@ -130,7 +131,8 @@ func (s *settingsState) micRecordingTestRow(cx *core.Scope) core.Node {
 					cx.Post(func() { level.Set(v) })
 				}
 			},
-		})
+		}
+		ss, err := rtc.OpenVoiceSession(cx, &cfg)
 		if err != nil {
 			_ = f.Close()
 			_ = os.Remove(f.Name())
@@ -151,6 +153,9 @@ func (s *settingsState) micRecordingTestRow(cx *core.Scope) core.Node {
 			log.Warn().Err(err).Msg("Failed to start microphone recording test")
 			a.showToast(locales.CallFailedAudio(cx))
 			return
+		}
+		if cfg.InputDevice != p.InputDevice || cfg.OutputDevice != p.OutputDevice {
+			p.OnDeviceFallback()
 		}
 		session = ss
 		testing.Set(true)
@@ -185,7 +190,7 @@ func (s *settingsState) micRecordingTestRow(cx *core.Scope) core.Node {
 		}
 		var device string
 		if a.callPrefs != nil {
-			device = a.audioPrefs().OutputDevice
+			device = a.audioPrefs().PlaybackDevice(cx)
 		}
 		ap, err := openAudioPlayer(cx, path, audioPlayerOptions{
 			Device:     device,
